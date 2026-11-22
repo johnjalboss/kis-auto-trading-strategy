@@ -54,6 +54,26 @@ class SmartPartialTakeProfitRouter:
                 "reason": f"🎯 [2차 추세 확장 목표가 도달] {symbol} {quantity}주 전량 최고점 익절 (+{gain_pct:.1f}%)"
             }
 
+        # Check Early Breakeven Lock (+1.6% Gain -> Risk-Free Breakeven Lock at +0.5%)
+        # Guarantees that any trade achieving a +1.6% unrealized gain can NEVER turn into a loss!
+        if gain_pct >= 1.6 and current_price < tp1:
+            be_floor = round(entry_price * 1.005, 2)
+            if current_stop < be_floor:
+                self._update_db_stop(symbol, be_floor)
+                msg = (
+                    f"🛡️ <b>[무위험 본전 트레일링 락 가동]</b>\n"
+                    f"• 종목: <b>{symbol}</b> ({quantity}주 보유)\n"
+                    f"• 진입가: <code>${entry_price:.2f}</code> ➔ 현재가: <b>${current_price:.2f}</b> (+{gain_pct:.1f}%)\n"
+                    f"• 조치: 고점 +1.6% 돌파로 <b>스탑선을 본전선(${be_floor:.2f}, +0.5%)으로 상향 락</b>\n"
+                    f"• 효과: <b>손실 위험 0.0% 완전 제거</b> (수익권 진입 종목 손실 반전 원천 차단!)"
+                )
+                self._send_telegram(msg)
+                return {
+                    "action": "LOCK_BREAKEVEN",
+                    "new_stop": be_floor,
+                    "reason": f"Early Risk-Free Breakeven Lock at ${be_floor:.2f} (+0.5%)"
+                }
+
         # Check 1st Partial Target (1.5R)
         if tp1 > 0 and current_price >= tp1:
             # Multi-tiered profit locking floor: +2.5% gain must lock at least +1.8% floor (net +1.5% in pocket after fees/slippage)

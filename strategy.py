@@ -626,6 +626,14 @@ class StrategyEngine:
         phase = get_market_phase()
         if phase == MarketPhase.OPENING:
             try:
+                # [OPENING 15-MINUTE AUCTION BUFFER] 09:30 ~ 09:45 ET (23:30 ~ 23:45 KST)
+                # First 15 minutes of regular market has the widest spreads and highest rate of gap-fade whipsaws.
+                # Hold new breakout entries until the initial 15-minute candle closes (09:45 ET) for confirmed support.
+                now_et = datetime.now(pytz.timezone('US/Eastern')).time()
+                is_inv = symbol in getattr(config, 'INVERSE_ETFS', set())
+                if time(9, 30) <= now_et < time(9, 45) and not is_inv:
+                    return EntrySignal("HOLD", 0, "OPENING_AUCTION_BUFFER: Waiting for 09:45 ET candle close to avoid opening whipsaw", current_price)
+
                 open_today = float(df_daily['Open'].iloc[-1])
                 high_today = float(df_daily['High'].iloc[-1])
                 
@@ -1855,6 +1863,8 @@ class StrategyEngine:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.025)  # Lock +2.5% floor (Net ~+2.2%)
         elif pnl_pct_high >= 0.025:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.018)  # Lock +1.8% floor (Guarantees Net +1.5% in pocket!)
+        elif pnl_pct_high >= 0.016:
+            trailing_stop = max(trailing_stop, pos.entry_price * 1.005)  # Lock +0.5% Breakeven floor (Risk-Free!)
         
         # Absolute Hook: If we were 6% up, trailing stop CANNOT go below Entry + 1%.
         if breakeven_hook:

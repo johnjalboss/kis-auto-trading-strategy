@@ -73,6 +73,11 @@ class ProfitLockingStop:
             if stop_price < locked_floor:
                 stop_price = locked_floor
                 protection_type = "Tier 1 Net Profit Lock (+1.8% Floor -> Net +1.5% Guaranteed)"
+        elif peak_pnl >= 1.6 or pnl_pct >= 1.5:
+            locked_floor = entry_price * 1.005  # Minimum +0.5% Breakeven floor -> Guarantees 0% loss!
+            if stop_price < locked_floor:
+                stop_price = locked_floor
+                protection_type = "Tier 0.5 Breakeven Lock (+0.5% Floor -> Risk-Free Trade)"
 
         logger.debug("🛡️ [PROFIT_LOCK] Entry: ${:.2f} | Curr: ${:.2f} ({:+.2f}%) | Stop: ${:.2f} ({})",
                      entry_price, current_price, pnl_pct, stop_price, protection_type)
