@@ -45,8 +45,8 @@ class LeaderPyramidingEngine:
 
         # Qualification: Gain >= +4.0% and score >= 75
         if gain_pct >= self.min_gain_pct and score >= 75:
-            # Move tranche 1 stop loss to entry price + 0.5%
-            breakeven_stop = round(entry_price * 1.005, 2)
+            # Move tranche 1 stop loss to guaranteed profit lock (+2.5%)
+            breakeven_stop = round(entry_price * 1.025, 2)
             res["new_breakeven_stop"] = breakeven_stop
 
             # Scale-in tranche size: 30% of existing shares

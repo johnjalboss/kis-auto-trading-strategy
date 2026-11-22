@@ -1733,11 +1733,11 @@ class StrategyEngine:
             hard_stop_pct = base_stop_pct
         
         hard_stop_price = pos.entry_price * (1 - hard_stop_pct)
-        effective_stop = max(stop_price, hard_stop_price)
+        effective_stop = max(stop_price, hard_stop_price, getattr(pos, 'stop_price', 0.0))
         
-        # Break-even stop for scale-out position
+        # Break-even / profit-locked stop for scale-out position
         if pos.half_sold:
-            effective_stop = max(effective_stop, pos.entry_price * 1.005)
+            effective_stop = max(effective_stop, getattr(pos, 'stop_price', 0.0), pos.entry_price * 1.018)
         
         if price <= effective_stop:
             # [OPENING NOISE SHIELD] 09:30 ~ 09:40 ET 시장 개장 직후 10분간 호가 공백으로 인한 일시적 언더슈팅 방어

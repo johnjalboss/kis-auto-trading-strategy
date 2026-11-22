@@ -164,9 +164,9 @@ class DynamicStopManager:
         if days_held >= 4:
             # Tighten to breakeven or better
             if current_price > entry_price:
-                trailing_stop = max(trailing_stop, entry_price * 1.005)
+                trailing_stop = max(trailing_stop, entry_price * 1.018)
                 should_tighten = True
-                tighten_reason = f"Day {days_held}: Moving to breakeven+"
+                tighten_reason = f"Day {days_held}: Moving to profit lock (+1.8%)"
         elif days_held >= 2:
             # Tighten ATR multiplier
             trailing_stop = position['highest_price'] - (atr * atr_mult * 0.5)

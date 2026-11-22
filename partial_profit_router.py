@@ -56,25 +56,33 @@ class SmartPartialTakeProfitRouter:
 
         # Check 1st Partial Target (1.5R)
         if tp1 > 0 and current_price >= tp1:
-            breakeven_stop = round(entry_price * 1.005, 2)  # Entry price + 0.5% commission cushion
+            # Multi-tiered profit locking floor: +2.5% gain must lock at least +1.8% floor (net +1.5% in pocket after fees/slippage)
+            if gain_pct >= 5.0:
+                locked_floor = entry_price * 1.038
+            elif gain_pct >= 3.5:
+                locked_floor = entry_price * 1.025
+            else:
+                locked_floor = entry_price * 1.018
+            breakeven_stop = round(max(locked_floor, current_stop), 2)
 
             # Case A: Single Share (quantity == 1) -> Lock Breakeven Stop
             if quantity == 1:
                 if current_stop < breakeven_stop:
                     # Update stop in DB
                     self._update_db_stop(symbol, breakeven_stop)
+                    lock_pct = (breakeven_stop / entry_price - 1.0) * 100.0
                     msg = (
-                        f"🛡️ <b>[1주 전용 무위험 트레일링 락 가동]</b>\n"
+                        f"🛡️ <b>[1주 전용 이익보존 트레일링 락 가동]</b>\n"
                         f"• 종목: <b>{symbol}</b> (1주 보유)\n"
                         f"• 진입가: <code>${entry_price:.2f}</code> ➔ 현재가: <b>${current_price:.2f}</b> (+{gain_pct:.1f}%)\n"
-                        f"• 조치: 1차 목표가(${tp1:.2f}) 돌파로 <b>스탑선을 본전+수수료선($ {breakeven_stop:.2f})으로 상향 락</b>\n"
-                        f"• 효과: <b>손실 위험 0.0% 완전 제거</b> 상태에서 2차 목표가(${tp2:.2f})까지 추세 추종 지속!"
+                        f"• 조치: 1차 목표가(${tp1:.2f}) 돌파로 <b>스탑선을 이익보존선(${breakeven_stop:.2f}, +{lock_pct:.1f}%)으로 상향 락</b>\n"
+                        f"• 효과: <b>최소 +1.5% 순수익 확보</b> 상태에서 2차 목표가(${tp2:.2f})까지 추세 추종 지속!"
                     )
                     self._send_telegram(msg)
                     return {
                         "action": "LOCK_BREAKEVEN",
                         "new_stop": breakeven_stop,
-                        "reason": f"1-Share Breakeven Lock at ${breakeven_stop:.2f}"
+                        "reason": f"1-Share Profit Lock at ${breakeven_stop:.2f} (+{lock_pct:.1f}%)"
                     }
                 return {"action": "HOLD"}
 
@@ -83,12 +91,13 @@ class SmartPartialTakeProfitRouter:
                 sell_qty = math.floor(quantity / 2)
                 rem_qty = quantity - sell_qty
                 self._update_db_stop_and_qty(symbol, rem_qty, breakeven_stop)
+                lock_pct = (breakeven_stop / entry_price - 1.0) * 100.0
                 msg = (
-                    f"🎯 <b>[1차 50% 분할 익절 & 무위험 트레이드 전환]</b>\n"
+                    f"🎯 <b>[1차 50% 분할 익절 & 이익보존 트레이드 전환]</b>\n"
                     f"• 종목: <b>{symbol}</b> (총 {quantity}주 중 <b>{sell_qty}주 분할 매도</b>)\n"
                     f"• 체결가: <b>${current_price:.2f}</b> (확정 수익률: <b>+{gain_pct:.1f}%</b>)\n"
-                    f"• 잔여 수량: <b>{rem_qty}주</b> (스탑선을 본전선 <code>${breakeven_stop:.2f}</code>으로 상향)\n"
-                    f"• 상태: <b>현금 수익 확정 + 남은 물량 100% 무위험 상태</b>로 2차 목표가(${tp2:.2f}) 추종"
+                    f"• 잔여 수량: <b>{rem_qty}주</b> (스탑선을 이익보존선 <code>${breakeven_stop:.2f}</code> (+{lock_pct:.1f}%)으로 상향)\n"
+                    f"• 상태: <b>현금 수익 확정 + 남은 물량 최소 +1.5% 순수익 확보 상태</b>로 2차 목표가(${tp2:.2f}) 추종"
                 )
                 self._send_telegram(msg)
                 return {
