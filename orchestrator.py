@@ -2782,18 +2782,37 @@ class BotOrchestrator:
                                     if curr_price > 0:
                                         exit_sig = self.strategy.check_exit(sym, curr_price)
                                         if exit_sig and exit_sig.action != "HOLD":
-                                            # [DUAL-THRESHOLD EXTENDED HOURS GUARD]
-                                            # 1. Catastrophic Emergency Stop (<= -7.5% or systemic CIRCUIT/PANIC):
-                                            #    Immediate exit in pre-market/after-hours to prevent catastrophic black swan loss.
-                                            # 2. Routine Stop Loss (-3.5% to -5.0%):
-                                            #    DEFERRED to regular open (22:30 KST) to avoid being wicked out by thin pre-market spreads.
+                                            # [DUAL-THRESHOLD EXTENDED HOURS GUARD with SPOOF/WICK FILTER]
+                                            # 1. Catastrophic Emergency News Risk (Gemini AI detected) -> Immediate exit.
+                                            # 2. Catastrophic Price Drawdown (<= -7.5%) -> Requires 2 consecutive cycles
+                                            #    to filter out single-tick spoof/wick anomalies in thin pre-market/after-hours.
+                                            # 3. Routine Stop Loss (-3.5% to -5.0%) -> DEFERRED to regular open for liquidity.
                                             reason_upper = exit_sig.reason.upper()
-                                            is_catastrophic = any(k in reason_upper for k in ["CIRCUIT", "PANIC", "BLACK_SWAN", "CATASTROPHIC"]) or (curr_price <= pos.entry_price * 0.925)
-                                            if is_catastrophic:
-                                                logger.warning("🚨 [EXTENDED-HOURS CATASTROPHIC STOP] {} severe drop (<= -7.5% or panic) @ ${:.2f} ({}). Immediate exit.", sym, curr_price, exit_sig.reason)
+                                            is_news_catastrophic = any(k in reason_upper for k in ["CIRCUIT", "PANIC", "BLACK_SWAN", "CATASTROPHIC", "BANKRUPTCY", "CLASS ACTION"])
+                                            is_price_catastrophic = (curr_price <= pos.entry_price * 0.925)
+
+                                            if is_news_catastrophic:
+                                                logger.warning("🚨 [EXTENDED-HOURS CATASTROPHIC NEWS STOP] {} news emergency ({}) @ ${:.2f}. Immediate exit.", sym, exit_sig.reason, curr_price)
                                                 self.phase_5_execute_trade(sym, "SELL", pos.quantity, curr_price, f"EXTENDED_HOURS_CATASTROPHIC_STOP: {exit_sig.reason}")
                                                 self.strategy.remove_position(sym)
+                                            elif is_price_catastrophic:
+                                                if not hasattr(self, "_ext_price_strikes"):
+                                                    self._ext_price_strikes = {}
+                                                strikes = self._ext_price_strikes.get(sym, 0) + 1
+                                                self._ext_price_strikes[sym] = strikes
+                                                if strikes >= 2:
+                                                    logger.warning("🚨 [EXTENDED-HOURS CATASTROPHIC STOP CONFIRMED] {} dropped <= -7.5% across 2 cycles @ ${:.2f} ({}). Executing emergency exit.",
+                                                                   sym, curr_price, exit_sig.reason)
+                                                    self.phase_5_execute_trade(sym, "SELL", pos.quantity, curr_price, f"EXTENDED_HOURS_CATASTROPHIC_STOP: {exit_sig.reason}")
+                                                    self.strategy.remove_position(sym)
+                                                    self._ext_price_strikes.pop(sym, None)
+                                                else:
+                                                    pnl_pct_calc = ((curr_price - pos.entry_price) / pos.entry_price) * 100.0
+                                                    logger.warning("⚠️ [EXTENDED-HOURS DROP DETECTED] {} @ ${:.2f} ({:.1f}%). Confirming on next cycle to filter thin pre-market anomaly...",
+                                                                   sym, curr_price, pnl_pct_calc)
                                             else:
+                                                if hasattr(self, "_ext_price_strikes") and sym in self._ext_price_strikes:
+                                                    self._ext_price_strikes.pop(sym, None)
                                                 logger.info("⏳ [EXTENDED_HOURS_DEFERRED] {} exit signal ({}) deferred to regular market open for institutional liquidity.",
                                                            sym, exit_sig.reason)
                         except Exception as eh_err:

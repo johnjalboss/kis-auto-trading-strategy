@@ -489,37 +489,44 @@ class Trader:
                 "CTX_AREA_NK200": ""
             }
             
-            try:
-                resp = requests.get(url, headers=self._get_headers(tr_id),
-                                  params=params, timeout=10)
-                resp.raise_for_status()
-                data = resp.json()
-                
-                if self.check_token_error(data, resp.status_code):
-                    time.sleep(1)
-                    continue
+            # Retry up to 3 times in case of intermittent socket/connection drops from KIS
+            for attempt in range(1, 4):
+                try:
+                    resp = requests.get(url, headers=self._get_headers(tr_id),
+                                      params=params, timeout=10)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    
+                    if self.check_token_error(data, resp.status_code):
+                        time.sleep(1)
+                        continue
 
-                if data.get("rt_cd") == "0":
-                    for item in data.get("output1", []):
-                        sym = item.get("ovrs_pdno", "").strip()
-                        qty_str = item.get("ovrs_cblc_qty", "") or item.get("ord_psbl_qty", "") or "0"
-                        try:
-                            qty = int(float(str(qty_str).strip()))
-                        except Exception:
-                            qty = 0
-                        
-                        if qty > 0 and sym:
-                            positions_dict[sym] = PositionInfo(
-                                symbol=sym,
-                                quantity=qty,
-                                avg_price=float(item.get("pchs_avg_pric", 0) or 0),
-                                current_price=float(item.get("now_pric2", 0) or 0),
-                                exchange=exchange_code
-                            )
-                else:
-                    logger.debug("Position query returned non-zero code {} on {}", data.get("rt_cd"), exchange_code)
-            except Exception as e:
-                logger.error("Position query failed for {}: {}", exchange_code, e)
+                    if data.get("rt_cd") == "0":
+                        for item in data.get("output1", []):
+                            sym = item.get("ovrs_pdno", "").strip()
+                            qty_str = item.get("ovrs_cblc_qty", "") or item.get("ord_psbl_qty", "") or "0"
+                            try:
+                                qty = int(float(str(qty_str).strip()))
+                            except Exception:
+                                qty = 0
+                            
+                            if qty > 0 and sym:
+                                positions_dict[sym] = PositionInfo(
+                                    symbol=sym,
+                                    quantity=qty,
+                                    avg_price=float(item.get("pchs_avg_pric", 0) or 0),
+                                    current_price=float(item.get("now_pric2", 0) or 0),
+                                    exchange=exchange_code
+                                )
+                    else:
+                        logger.debug("Position query returned non-zero code {} on {}", data.get("rt_cd"), exchange_code)
+                    break  # Success
+                except Exception as e:
+                    if attempt < 3:
+                        logger.warning("Position query retry {}/3 for {}: {}", attempt, exchange_code, e)
+                        time.sleep(0.8)
+                    else:
+                        logger.error("Position query permanently failed for {}: {}", exchange_code, e)
                 
         return list(positions_dict.values())
     
@@ -540,8 +547,12 @@ class Trader:
         }
         if exchange:
             exchange = QUOTE_MAP.get(exchange.upper(), exchange)
-            
-        exchanges_to_try = [exchange] if exchange else [self._exchange_mapper.get_quote_exchange(symbol)]
+            exchanges_to_try = [exchange]
+        elif symbol.upper() in self._exchange_mapper.SYMBOL_EXCHANGE:
+            exchanges_to_try = [self._exchange_mapper.get_quote_exchange(symbol)]
+        else:
+            # For unmapped symbols, probe NAS, NYS, AMS to dynamically discover and cache
+            exchanges_to_try = ["NAS", "NYS", "AMS"]
         
         # Check if currently in Pre-Market or After-Hours session
         try:
@@ -1111,7 +1122,11 @@ class Trader:
                        order_id, max_wait, symbol)
         return False
 
-    def get_order_fill_price(self, order_id: str, symbol: str, default_price: float) -> float:
+    def get_exchange(self, symbol: str) -> str:
+        """Alias to ExchangeMapper.get_exchange for convenience"""
+        return self._exchange_mapper.get_exchange(symbol)
+
+    def get_order_fill_price(self, order_id: str, symbol: str, default_price: float, exchange: str = None) -> float:
         """
         Queries KIS Overseas Order Execution History (inquire-ccnl) to retrieve the EXACT 
         market execution/fill price matched on the exchange, rather than the submitted limit order price.
@@ -1120,39 +1135,41 @@ class Trader:
             return default_price
             
         try:
-            exchange = self.get_exchange(symbol)
+            target_exchange = exchange or self._exchange_mapper.get_exchange(symbol)
+            exchanges_to_query = [target_exchange] if target_exchange in ["NYSE", "NASD", "AMEX"] else ["NYSE", "NASD", "AMEX"]
             headers = self._get_headers("TTTS3035R")
-            from datetime import datetime, date
+            from datetime import date
             today_str = date.today().strftime("%Y%m%d")
-            params = {
-                "CANO": config.KIS_CANO,
-                "ACNT_PRDT_CD": config.KIS_ACNT_PRDT_CD,
-                "PDNO": "%",
-                "ORD_STRT_DT": today_str,
-                "ORD_END_DT": today_str,
-                "SLL_BUY_DVSN": "00",
-                "CCLD_DVSN": "00",
-                "OVRS_EXCG_CD": exchange,
-                "SORT_SQN": "DS",
-                "ORD_DT": "",
-                "ORD_GNO_BRNO": "",
-                "ODNO": order_id,
-                "CTX_AREA_FK200": "",
-                "CTX_AREA_NK200": ""
-            }
-            url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-ccnl"
-            r = requests.get(url, headers=headers, params=params, timeout=8)
-            if r.ok:
-                data = r.json()
-                for item in data.get("output", []):
-                    item_odno = item.get("odno", "")
-                    if item_odno == order_id or not order_id:
-                        ccld_p = float(item.get("ft_ccld_pric3", 0.0) or 0.0)
-                        ccld_qty = int(item.get("ft_ccld_qty", 0) or 0)
-                        if ccld_p > 0 and ccld_qty > 0:
-                            logger.info("🎯 [REAL_FILL_PRICE] Order {} ({}) actual broker fill price: ${:.2f} (vs submitted ${:.2f})",
-                                        order_id, symbol, ccld_p, default_price)
-                            return ccld_p
+            for excd in exchanges_to_query:
+                params = {
+                    "CANO": config.KIS_CANO,
+                    "ACNT_PRDT_CD": config.KIS_ACNT_PRDT_CD,
+                    "PDNO": "%",
+                    "ORD_STRT_DT": today_str,
+                    "ORD_END_DT": today_str,
+                    "SLL_BUY_DVSN": "00",
+                    "CCLD_DVSN": "00",
+                    "OVRS_EXCG_CD": excd,
+                    "SORT_SQN": "DS",
+                    "ORD_DT": "",
+                    "ORD_GNO_BRNO": "",
+                    "ODNO": order_id,
+                    "CTX_AREA_FK200": "",
+                    "CTX_AREA_NK200": ""
+                }
+                url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-ccnl"
+                r = requests.get(url, headers=headers, params=params, timeout=8)
+                if r.ok:
+                    data = r.json()
+                    for item in data.get("output", []):
+                        item_odno = item.get("odno", "")
+                        if item_odno == order_id or not order_id:
+                            ccld_p = float(item.get("ft_ccld_pric3", 0.0) or 0.0)
+                            ccld_qty = int(item.get("ft_ccld_qty", 0) or 0)
+                            if ccld_p > 0 and ccld_qty > 0:
+                                logger.info("🎯 [REAL_FILL_PRICE] Order {} ({}) actual broker fill price: ${:.2f} (vs submitted ${:.2f})",
+                                            order_id, symbol, ccld_p, default_price)
+                                return ccld_p
         except Exception as e:
             logger.debug("Failed to query inquire-ccnl for order {}: {}", order_id, e)
             

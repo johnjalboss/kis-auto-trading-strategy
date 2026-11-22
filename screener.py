@@ -1600,13 +1600,13 @@ class DynamicScreener:
                             sector_bonus = 25
                             logger.info("🚀 [REGIME_BULL_LEADER] {} in leading sector {} (+25 bonus)", symbol, _sym_etf2)
                         elif _is_bear:
-                            # 약세장: 자금이 몰리는 방어적 피난처(필수소비, 헬스케어, 유틸리티, 에너지)에만 방어 프리미엄
+                            # 약세장: 방어주(XLP, XLV, XLU) 과도한 쏠림 방지 (가산점 +10으로 균형 조절)
                             _defensive_etfs = {"XLP", "XLV", "XLU", "XLE", "XLRE"}
                             if _sym_etf2 in _defensive_etfs:
-                                sector_bonus = 25
-                                logger.info("🛡️ [REGIME_BEAR_DEFENDER] {} in defensive haven {} (+25 bonus)", symbol, _sym_etf2)
-                            else:
                                 sector_bonus = 10
+                                logger.info("🛡️ [REGIME_BEAR_DEFENDER] {} in defensive haven {} (+10 bonus)", symbol, _sym_etf2)
+                            else:
+                                sector_bonus = 5
                         else:
                             sector_bonus = 15
                             
@@ -1671,7 +1671,8 @@ class DynamicScreener:
                         qqq_ret_6m = (float(qqq_close[-1]) / float(qqq_close[0]) - 1) * 100 if len(qqq_close) >= 130 else qqq_ret_3m
                         rs_qqq = (ret_3m - qqq_ret_3m) * 0.6 + (ret_6m - qqq_ret_6m) * 0.4
 
-                    rs_val = min(rs_spy, rs_qqq)  # SPY와 QQQ 둘 다 이겨야 진정한 시장 주도주
+                    # SPY와 QQQ의 가중 평균 상대강도로 종합 판단 (단일 지수 왜곡 방지)
+                    rs_val = (rs_spy + rs_qqq) / 2.0
 
                     if rs_val > 15:
                         rs_bonus = 25  # Alpha market leader (폭발적 주도주)
@@ -1679,13 +1680,16 @@ class DynamicScreener:
                     elif rs_val > 5:
                         rs_bonus = 15  # Solid leader
                         logger.info("📈 [RS_BONUS] {} outperforms Market by +{:.1f}%! Applying +15 bonus.", symbol, rs_val)
-                    elif rs_val < -5:
-                        rs_bonus = -40  # 시장(QQQ/SPY) 대비 명백한 역배열/소외주
+                    elif rs_val >= -10:
+                        rs_bonus = 0   # 시장과 유사한 정상 건강한 조정/횡보 (-10% ~ +5%)
+                        logger.debug("RS_IN_LINE: {} in line with Market ({:.1f}%)", symbol, rs_val)
+                    elif rs_val >= -20:
+                        rs_bonus = -15  # 완만한 언더퍼폼
+                        logger.info("⚠️ [RS_PENALTY] {} moderately lags Market by {:.1f}%.", symbol, rs_val)
+                    else:
+                        rs_bonus = -35  # 시장 대비 -20% 이상 심각한 역배열 붕괴 종목만 차단
                         is_severe_laggard = True
-                        logger.info("🚨 [RS_LAGGARD_VETO] {} lags Market by {:.1f}%! Capping score & vetting out.", symbol, rs_val)
-                    elif rs_val < 0:
-                        rs_bonus = -15
-                        logger.info("⚠️ [RS_PENALTY] {} slightly lags Market by {:.1f}%.", symbol, rs_val)
+                        logger.info("🚨 [RS_LAGGARD_VETO] {} severely lags Market by {:.1f}%! Capping score & vetting out.", symbol, rs_val)
             except Exception as e:
                 logger.debug("Failed to calculate RS benchmark for {}: {}", symbol, e)
 
