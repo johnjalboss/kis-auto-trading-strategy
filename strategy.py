@@ -622,7 +622,32 @@ class StrategyEngine:
                 return EntrySignal("HOLD", 0, f"EXCESSIVE_VOLATILITY_GUARD: NATR {_natr:.2f}% > {_max_natr:.2f}%", current_price)
         except Exception as _vol_err:
             logger.warning("⚠️ [strategy.py] Volatility guard check error for {}: {}", symbol, _vol_err)
-        # 7. Intraday Morning Volatility Guards (Bull Trap / Fade Guards)
+        # 7. Intraday Daily Candle Health & Market Wind Guards
+        is_inv = symbol in getattr(config, 'INVERSE_ETFS', set())
+        open_today = float(df_daily['Open'].iloc[-1])
+        high_today = float(df_daily['High'].iloc[-1])
+
+        # 7a. Intraday Red Candle Guard (Universal across ALL market phases)
+        # Never buy a momentum/breakout stock that is red intraday (Price < Open)!
+        # A stock below today's open has net daily selling pressure (falling knife).
+        # Exception: Oversold bounce setups (Setup C) where RSI < 35 are handled by mean reversion.
+        if current_price < open_today and not is_inv:
+            return EntrySignal("HOLD", 0, f"INTRADAY_RED_CANDLE_GUARD: Price (${current_price:.2f}) < Today Open (${open_today:.2f}) — sellers dominating today", current_price)
+
+        # 7b. Intraday SPY Market Wind Guard (Do not buy when broader market is dumping)
+        try:
+            _spy_intraday_df = kis_data.get_daily_ohlcv("SPY", days=2)
+            if _spy_intraday_df is not None and len(_spy_intraday_df) >= 1:
+                _spy_open = float(_spy_intraday_df['Open'].iloc[-1])
+                _spy_last = float(_spy_intraday_df['Close'].iloc[-1])
+                if _spy_open > 0 and _spy_last > 0:
+                    _spy_drop = (_spy_last - _spy_open) / _spy_open
+                    if _spy_drop < -0.008 and not is_inv:
+                        return EntrySignal("HOLD", 0, f"MARKET_INTRADAY_DUMP_GUARD: SPY down {_spy_drop:+.2%} today — broad market dumping, freezing buys", current_price)
+        except Exception as _spy_mkt_err:
+            logger.debug("SPY intraday dump check skipped: {}", _spy_mkt_err)
+
+        # 7c. Intraday Opening Volatility Guards (Bull Trap / Fade Guards)
         phase = get_market_phase()
         if phase == MarketPhase.OPENING:
             try:
@@ -630,16 +655,8 @@ class StrategyEngine:
                 # First 15 minutes of regular market has the widest spreads and highest rate of gap-fade whipsaws.
                 # Hold new breakout entries until the initial 15-minute candle closes (09:45 ET) for confirmed support.
                 now_et = datetime.now(pytz.timezone('US/Eastern')).time()
-                is_inv = symbol in getattr(config, 'INVERSE_ETFS', set())
                 if time(9, 30) <= now_et < time(9, 45) and not is_inv:
                     return EntrySignal("HOLD", 0, "OPENING_AUCTION_BUFFER: Waiting for 09:45 ET candle close to avoid opening whipsaw", current_price)
-
-                open_today = float(df_daily['Open'].iloc[-1])
-                high_today = float(df_daily['High'].iloc[-1])
-                
-                # Gap & Crap Guard
-                if current_price < open_today:
-                    return EntrySignal("HOLD", 0, f"MORNING_GAP_AND_CRAP_GUARD: Price below daily open (${open_today:.2f})", current_price)
                 
                 # Morning Fade Guard
                 daily_range = high_today - open_today
