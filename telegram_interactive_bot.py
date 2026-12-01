@@ -930,23 +930,29 @@ class TelegramInteractiveBot:
         try:
             from database import get_database
             from datetime import timedelta, datetime, date
+            import pytz
             db = get_database()
-            now = datetime.now()
+            try:
+                db.sync_broker_realized_trades(days=14)
+            except Exception as sync_err:
+                logger.debug("Telegram PnL broker sync skipped: {}", sync_err)
+
+            now_et = datetime.now(pytz.timezone('US/Eastern'))
             day1_date = date(2026, 8, 14)
             if period == "today":
-                start_d = now.date()
-                end_d = now.date()
+                start_d = now_et.date()
+                end_d = now_et.date()
                 title = "💰 <b>오늘의 실현 손익</b>"
                 empty_msg = "📭 오늘은 아직 청산(SELL) 완료된 매매가 없습니다."
             elif period == "weekly":
-                end_d = now.date()
+                end_d = now_et.date()
                 start_d = max(day1_date, end_d - timedelta(days=7))
-                title = "📅 <b>최근 7일 누적 매매 성과</b>"
+                title = f"📅 <b>최근 7일 누적 매매 성과</b> ({start_d} ~ {end_d} ET)"
                 empty_msg = "📭 최근 7일간 청산(SELL) 완료된 매매가 없습니다."
             elif period == "monthly":
-                end_d = now.date()
+                end_d = now_et.date()
                 start_d = max(day1_date, end_d - timedelta(days=30))
-                title = "📅 <b>최근 30일(월간) 누적 매매 성과 (Day 1: 2026-08-14 기준)</b>"
+                title = f"📅 <b>최근 30일(월간) 누적 매매 성과</b> ({start_d} ~ {end_d} ET)"
                 empty_msg = "📭 8월 14일 이후 최근 30일간 청산(SELL) 완료된 매매가 없습니다."
             else:  # total - strictly starting 2026-08-14 Day 1
                 start_d = day1_date
@@ -956,6 +962,7 @@ class TelegramInteractiveBot:
 
             trades = db.get_trades_range(start_d, end_d)
             sells = [t for t in (trades or []) if t.side == "SELL"]
+            buys = [t for t in (trades or []) if t.side == "BUY"]
 
             # Calculate open positions unrealized PnL & account equity
             unrealized_pnl = 0.0
@@ -981,11 +988,19 @@ class TelegramInteractiveBot:
                     f"• {empty_msg}",
                     f"• <b>보유 포지션 미실현 손익</b>: <b>{'+' if unrealized_pnl>=0 else ''}${unrealized_pnl:,.2f} ({unreal_pct:+.2f}%)</b>",
                     f"• <b>계좌 총 평가 자산</b>: <b>${total_eq:,.2f} USD</b>",
+                ]
+                if buys:
+                    lines.append("━" * 18)
+                    lines.append(f"<b>[기간 내 신규 매수 내역 ({len(buys)}건)]</b>")
+                    for b in reversed(buys[-5:]):
+                        b_date = str(b.entry_time or "")[:10]
+                        lines.append(f"🔵 <b>{b.symbol}</b> x{b.quantity}주 @ <code>${b.price:,.2f}</code> ({b_date})")
+                lines.extend([
                     "━" * 18,
                     "💡 <b>[실전 투자 조언 & 운용 가이드]</b>",
                     "• <b>계좌 방어 전략</b>: 잦은 매매로 인한 수수료/슬리피지를 방지하고, 확실한 5대 직교 팩터 고점수 종목만 선별 진입합니다.",
                     "• <b>추천 행동</b>: [실시간 후보 Top 5]를 주기적으로 점검하시기 바랍니다."
-                ]
+                ])
                 self._send_reply("\n".join(lines))
                 return
 

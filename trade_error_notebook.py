@@ -19,9 +19,14 @@ class TradeErrorNotebook:
         self.db_path = db_path if os.path.exists(db_path) else "/home/ubuntu/kis-auto-trading/trades.db"
         self._init_tables()
 
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        return conn
+
     def _init_tables(self):
         """Ensure detailed trade metadata & error notebook tables exist"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cur = conn.cursor()
         
         cur.execute("""
@@ -48,6 +53,28 @@ class TradeErrorNotebook:
         )
         """)
         conn.commit()
+        
+        # 🔄 Auto-migration for legacy tables missing new columns
+        for col, col_type in [
+            ("entry_score", "INTEGER"),
+            ("score_breakdown", "TEXT"),
+            ("regime", "TEXT"),
+            ("vpin_toxicity", "REAL"),
+            ("parkinson_vol", "REAL"),
+            ("rs_momentum_rank", "REAL"),
+            ("setup_reason", "TEXT"),
+            ("holding_hours", "REAL"),
+            ("pnl", "REAL DEFAULT 0"),
+            ("pnl_pct", "REAL DEFAULT 0"),
+            ("error_tag", "TEXT"),
+            ("diagnostic_notes", "TEXT")
+        ]:
+            try:
+                cur.execute(f"ALTER TABLE trade_details ADD COLUMN {col} {col_type}")
+                conn.commit()
+            except Exception:
+                pass
+
         conn.close()
 
     def record_entry_detail(self, symbol: str, quantity: int, price: float, score: int, 
@@ -55,7 +82,7 @@ class TradeErrorNotebook:
                             volatility: float = 0.0, rs_rank: float = 0.0, reason: str = ""):
         """Record ultra-detailed metadata for BUY entries"""
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             cur = conn.cursor()
             cur.execute("""
             INSERT INTO trade_details 
@@ -71,7 +98,7 @@ class TradeErrorNotebook:
     def record_exit_detail(self, symbol: str, quantity: int, exit_price: float, pnl: float, pnl_pct: float, reason: str):
         """Record ultra-detailed metadata and generate Error Notebook tag for SELL exits"""
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             cur = conn.cursor()
             cur.row_factory = sqlite3.Row
             
@@ -122,7 +149,7 @@ class TradeErrorNotebook:
 
     def generate_error_notebook_report(self) -> dict:
         """Generate structured Error Notebook Summary for Quant Strategy Refinement"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         

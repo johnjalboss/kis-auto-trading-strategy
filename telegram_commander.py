@@ -393,8 +393,13 @@ def _handle_weekly_pnl() -> str:
     try:
         from database import get_database
         from datetime import timedelta, datetime
+        import pytz
         db = get_database()
-        end_d = datetime.now().date()
+        try:
+            db.sync_broker_realized_trades(days=14)
+        except Exception:
+            pass
+        end_d = datetime.now(pytz.timezone('US/Eastern')).date()
         start_d = end_d - timedelta(days=7)
         trades = db.get_trades_range(start_d, end_d)
         sells = [t for t in (trades or []) if t.side == "SELL"]
@@ -403,7 +408,7 @@ def _handle_weekly_pnl() -> str:
         total_pnl = sum(t.pnl for t in sells)
         wins = sum(1 for t in sells if t.pnl > 0)
         wr = (wins / len(sells) * 100) if sells else 0.0
-        lines = [f"📅 <b>최근 7일 누적 매매 성과</b>"]
+        lines = [f"📅 <b>최근 7일 누적 매매 성과</b> ({start_d} ~ {end_d} ET)"]
         lines.append("━" * 18)
         lines.append(f"총 청산 건수: <b>{len(sells)}건</b> ({wins}승 / {len(sells)-wins}패)")
         lines.append(f"실시간 승률: <b>{wr:.1f}%</b>")
@@ -418,8 +423,13 @@ def _handle_monthly_pnl() -> str:
     try:
         from database import get_database
         from datetime import timedelta, datetime
+        import pytz
         db = get_database()
-        end_d = datetime.now().date()
+        try:
+            db.sync_broker_realized_trades(days=30)
+        except Exception:
+            pass
+        end_d = datetime.now(pytz.timezone('US/Eastern')).date()
         start_d = end_d - timedelta(days=30)
         trades = db.get_trades_range(start_d, end_d)
         sells = [t for t in (trades or []) if t.side == "SELL"]

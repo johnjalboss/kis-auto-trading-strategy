@@ -69,12 +69,12 @@ class TradeDatabase:
     
     @contextmanager
     def _get_conn(self):
-        """Get database connection with auto-commit, 30s busy timeout, and WAL mode"""
+        """Get database connection with auto-commit and 30s busy timeout (DELETE journal mode)"""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout = 30000;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA synchronous = FULL;")
             yield conn
             conn.commit()
         except Exception as e:
@@ -86,11 +86,12 @@ class TradeDatabase:
     def _init_db(self):
         """Initialize database tables"""
         with self._get_conn() as conn:
-            # Enable WAL mode for high concurrency
+            # Use standard DELETE rollback journal instead of WAL to eliminate cross-process
+            # -shm/-wal descriptor corruption across systemd daemons and cron jobs.
             try:
-                conn.execute("PRAGMA journal_mode=WAL;")
-            except Exception as wal_err:
-                logger.warning("Failed to set WAL mode: {}", wal_err)
+                conn.execute("PRAGMA journal_mode=DELETE;")
+            except Exception as jm_err:
+                logger.warning("Failed to set DELETE journal mode: {}", jm_err)
                 
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS trades (
@@ -342,26 +343,164 @@ class TradeDatabase:
             except Exception as td_err:
                 logger.debug("trade_details query in get_trades_range skipped: {}", td_err)
 
-            # 2. Fetch from trades table (Legacy format)
+            # 2. Fetch from trades table (Legacy & Reconciled format)
             try:
                 rows = conn.execute("""
                     SELECT * FROM trades 
-                    WHERE (exit_time IS NOT NULL AND DATE(exit_time, ?) BETWEEN ? AND ?)
-                       OR (exit_time IS NULL AND entry_time IS NOT NULL AND DATE(entry_time, ?) BETWEEN ? AND ?)
-                       OR (exit_time IS NULL AND entry_time IS NULL AND created_at IS NOT NULL AND DATE(created_at, ?) BETWEEN ? AND ?)
-                    ORDER BY created_at ASC
-                """, (offset_modifier, start.isoformat(), end.isoformat(),
-                      offset_modifier, start.isoformat(), end.isoformat(),
-                      offset_modifier, start.isoformat(), end.isoformat())).fetchall()
+                    WHERE DATE(COALESCE(exit_time, entry_time, datetime(created_at, '+9 hours')), ?) BETWEEN ? AND ?
+                    ORDER BY COALESCE(exit_time, entry_time, datetime(created_at, '+9 hours')) ASC
+                """, (offset_modifier, start.isoformat(), end.isoformat())).fetchall()
                 for r in rows:
                     tr_rec = self._row_to_trade(r)
-                    # Deduplicate if already present in trade_details
-                    if not any(t.symbol == tr_rec.symbol and t.side == tr_rec.side and str(t.exit_time)[:13] == str(tr_rec.exit_time)[:13] for t in trades_list):
+                    # If exit_time and entry_time are both missing, synthesize from UTC created_at + 9h
+                    if tr_rec.exit_time is None and tr_rec.entry_time is None and 'created_at' in r.keys() and r['created_at']:
+                        try:
+                            tr_rec.exit_time = datetime.fromisoformat(str(r['created_at'])) + timedelta(hours=9)
+                        except Exception:
+                            pass
+                    # Deduplicate against trade_details using (symbol, side, hour_or_date+pnl)
+                    tr_ts = str(tr_rec.exit_time or tr_rec.entry_time or "")
+                    is_dup = False
+                    for t in trades_list:
+                        if t.symbol == tr_rec.symbol and t.side == tr_rec.side:
+                            t_ts = str(t.exit_time or t.entry_time or "")
+                            if (t_ts[:13] and t_ts[:13] == tr_ts[:13]) or (
+                                t_ts[:10] == tr_ts[:10] and int(t.quantity or 0) == int(tr_rec.quantity or 0)
+                                and round(float(t.pnl or 0.0), 1) == round(float(tr_rec.pnl or 0.0), 1)
+                            ):
+                                is_dup = True
+                                break
+                    if not is_dup:
                         trades_list.append(tr_rec)
             except Exception as tr_err:
                 logger.debug("trades query in get_trades_range skipped: {}", tr_err)
         
         return trades_list
+
+    def sync_broker_realized_trades(self, days: int = 14, force: bool = False) -> int:
+        """
+        Queries KIS Overseas Period Profit API (TTTS3039R / VTTS3039R) for the past `days`
+        and backfills any executed SELL trades missing from local SQLite trades.db.
+        Returns the number of newly inserted trades.
+        """
+        import time as _time
+        now_ts = _time.time()
+        last_sync = getattr(self, "_last_broker_sync_ts", 0.0)
+        if not force and (now_ts - last_sync) < 60.0:
+            return 0
+        self._last_broker_sync_ts = now_ts
+
+        inserted = 0
+        try:
+            import pytz
+            import requests
+            from trader import Trader
+
+            t = Trader()
+            tr_id = "VTTS3039R" if t.is_paper else "TTTS3039R"
+            url = f"{t.base_url}/uapi/overseas-stock/v1/trading/inquire-period-profit"
+
+            now_et = datetime.now(pytz.timezone('US/Eastern'))
+            end_dt = (datetime.now() + timedelta(days=1)).strftime("%Y%m%d")
+            start_dt = (now_et - timedelta(days=days)).strftime("%Y%m%d")
+
+            all_items = []
+            seen_api_keys = set()
+            for excd in ["NASD", "NYSE", "AMEX"]:
+                _time.sleep(0.1)
+                params = {
+                    "CANO": t.account_no,
+                    "ACNT_PRDT_CD": t.account_cd,
+                    "OVRS_EXCG_CD": excd,
+                    "NATN_CD": "",
+                    "CRCY_CD": "",
+                    "PDNO": "",
+                    "INQR_STRT_DT": start_dt,
+                    "INQR_END_DT": end_dt,
+                    "WCRC_FRCR_DVSN_CD": "01",
+                    "CTX_AREA_FK200": "",
+                    "CTX_AREA_NK200": ""
+                }
+                resp = requests.get(url, headers=t._get_headers(tr_id), params=params, timeout=10)
+                if not resp.ok:
+                    continue
+                data = resp.json()
+                if data.get("rt_cd") != "0":
+                    continue
+                for item in data.get("output1", []):
+                    trad_day = str(item.get("trad_day", "")).strip()
+                    sym = str(item.get("ovrs_pdno", "")).strip()
+                    qty = int(float(item.get("slcl_qty", 0) or 0))
+                    pnl = float(item.get("ovrs_rlzt_pfls_amt", 0) or 0.0)
+                    if not trad_day or not sym or qty <= 0:
+                        continue
+                    k = (trad_day, sym, qty, round(pnl, 2))
+                    if k not in seen_api_keys:
+                        seen_api_keys.add(k)
+                        all_items.append(item)
+
+            if not all_items:
+                return 0
+
+            with self._get_conn() as conn:
+                existing_sells = conn.execute("""
+                    SELECT symbol, quantity, pnl,
+                           COALESCE(exit_time, entry_time, datetime(created_at, '+9 hours')) as ts
+                    FROM trades WHERE side = 'SELL'
+                    UNION ALL
+                    SELECT symbol, quantity, pnl, created_at as ts
+                    FROM trade_details WHERE side = 'SELL'
+                """).fetchall()
+
+                for item in all_items:
+                    trad_day = str(item.get("trad_day", "")).strip()
+                    sym = str(item.get("ovrs_pdno", "")).strip()
+                    qty = int(float(item.get("slcl_qty", 0) or 0))
+                    avg_sell_px = float(item.get("avg_sll_unpr", 0) or 0.0)
+                    pnl = float(item.get("ovrs_rlzt_pfls_amt", 0) or 0.0)
+                    pftrt = float(item.get("pftrt", 0) or 0.0) / 100.0  # store decimal fraction
+                    total_amt = float(item.get("frcr_sll_amt_smtl1", 0) or (avg_sell_px * qty))
+
+                    trad_date_iso = f"{trad_day[:4]}-{trad_day[4:6]}-{trad_day[6:8]}"
+                    trad_d = date.fromisoformat(trad_date_iso)
+
+                    already_exists = False
+                    for er in existing_sells:
+                        if er["symbol"] != sym:
+                            continue
+                        er_qty = int(er["quantity"] or 0)
+                        er_pnl = float(er["pnl"] or 0.0)
+                        er_ts = str(er["ts"] or "")[:10]
+                        day_close = False
+                        if er_ts:
+                            try:
+                                er_d = date.fromisoformat(er_ts)
+                                day_close = abs((er_d - trad_d).days) <= 1
+                            except Exception:
+                                day_close = False
+                        if day_close and (er_qty == qty or abs(er_pnl - pnl) <= 0.50):
+                            already_exists = True
+                            break
+
+                    if not already_exists:
+                        # Store KST timestamp inside the matching US Eastern trading date
+                        # (e.g. 23:55 KST on trad_day -> 09:55 EST on trad_day)
+                        exit_ts_kst = f"{trad_date_iso} 23:55:00"
+                        conn.execute("""
+                            INSERT INTO trades (symbol, side, quantity, price, total, exit_time, pnl, pnl_pct, reason)
+                            VALUES (?, 'SELL', ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            sym, qty, avg_sell_px, total_amt, exit_ts_kst,
+                            round(pnl, 4), round(pftrt, 6),
+                            "BROKER_PERIOD_PROFIT_SYNC: KIS Realized Settlement"
+                        ))
+                        inserted += 1
+                        logger.info("🔄 [BROKER_SYNC] Backfilled missed SELL into trades.db: {} x{} @ ${:.2f} (PnL ${:+.2f}, {})",
+                                    sym, qty, avg_sell_px, pnl, trad_date_iso)
+        except Exception as sync_err:
+            logger.debug("sync_broker_realized_trades skipped: {}", sync_err)
+
+        return inserted
 
     def _row_to_trade(self, row) -> TradeRecord:
         """Convert database row to TradeRecord safely"""
@@ -603,14 +742,24 @@ class TradeDatabase:
             os.makedirs(backup_dir, exist_ok=True)
             today_str = datetime.now().strftime("%Y%m%d")
             backup_file = os.path.join(backup_dir, f"trades_backup_{today_str}.db")
+            tmp_backup = backup_file + ".tmp"
             
             if os.path.exists(self.db_path):
-                # SQLite Online Backup API for 100% ACID consistency during live trading
+                # SQLite Online Backup API to temp file then atomic replace
                 with self._get_conn() as src_conn:
-                    dst_conn = sqlite3.connect(backup_file)
+                    dst_conn = sqlite3.connect(tmp_backup, timeout=30.0)
+                    dst_conn.execute("PRAGMA busy_timeout = 30000;")
                     src_conn.backup(dst_conn)
+                    ic_row = dst_conn.execute("PRAGMA integrity_check;").fetchone()
                     dst_conn.close()
-                logger.info("🛡️ [DB_BACKUP] Atomic snapshot created: {}", backup_file)
+                if ic_row and ic_row[0] == "ok":
+                    os.replace(tmp_backup, backup_file)
+                    logger.info("🛡️ [DB_BACKUP] Atomic snapshot created: {}", backup_file)
+                else:
+                    if os.path.exists(tmp_backup):
+                        os.remove(tmp_backup)
+                    logger.warning("DB backup skipped: integrity check failed ({})", ic_row)
+                    return None
                 
                 # Retention cleanup (keep last 30 daily backups)
                 all_backups = sorted([os.path.join(backup_dir, f) for f in os.listdir(backup_dir) if f.startswith("trades_backup_")])

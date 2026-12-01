@@ -77,16 +77,24 @@ class DailySettlementReporter:
         offset_modifier = f"-{offset_hours} hours"
 
         try:
-            conn = sqlite3.connect(str(self.db_path))
+            try:
+                from database import Database
+                Database(str(self.db_path)).sync_broker_realized_trades(days=7)
+            except Exception as sync_err:
+                logger.debug("Daily settlement broker sync skipped: {}", sync_err)
+
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 30000;")
             cur = conn.cursor()
             cur.execute("""
                 SELECT symbol, side, quantity, price, pnl, pnl_pct, setup_reason as reason, created_at
                 FROM trade_details
                 WHERE side = 'SELL' AND date(created_at, ?) = ?
                 UNION ALL
-                SELECT symbol, side, quantity, price, pnl, pnl_pct, reason, created_at
+                SELECT symbol, side, quantity, price, pnl, pnl_pct, reason,
+                       COALESCE(exit_time, datetime(created_at, '+9 hours')) as created_at
                 FROM trades
-                WHERE side = 'SELL' AND date(created_at, ?) = ?
+                WHERE side = 'SELL' AND date(COALESCE(exit_time, datetime(created_at, '+9 hours')), ?) = ?
                 ORDER BY created_at ASC
             """, (offset_modifier, today_str, offset_modifier, today_str))
             rows = cur.fetchall()
@@ -193,20 +201,6 @@ class DailySettlementReporter:
         """Sends daily settlement report card to Telegram."""
         try:
             res = self.generate_daily_report(target_date)
-            target_str = res.get("date", "")
-
-            # Check if target date was a market holiday or weekend with 0 trades
-            try:
-                from scheduler import TradingScheduler
-                sched = TradingScheduler()
-                if res.get("trades_count", 0) == 0:
-                    if sched.is_holiday(target_str) or not sched.is_trading_day(target_str):
-                        h_name = sched.get_holiday_name(target_str) or "휴장일"
-                        logger.info("Market was closed on {} ({}) with 0 trades. Skipping daily settlement card.", target_str, h_name)
-                        return True
-            except Exception as _sched_err:
-                logger.debug("Holiday check in settlement report error: {}", _sched_err)
-
             msg = res.get("telegram_msg", "")
             if not msg:
                 return False

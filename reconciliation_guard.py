@@ -63,7 +63,8 @@ class BrokerPositionReconciliationGuard:
             logger.info("Reconciliation: No broker positions returned or market closed.")
             return {"status": "skipped", "broker_count": 0}
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000;")
         cur = conn.cursor()
 
         broker_symbols = set()

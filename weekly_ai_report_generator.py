@@ -62,23 +62,21 @@ class WeeklyAIReportGenerator:
             return stats
 
         try:
-            conn = sqlite3.connect(self.db_path)
+            # First reconcile any missed broker realized trades from KIS TTTS3039R
+            try:
+                from database import Database
+                Database(self.db_path).sync_broker_realized_trades(days=14)
+            except Exception as sync_err:
+                logger.debug("Weekly report broker sync skipped: {}", sync_err)
+
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 30000;")
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
             # Query closed trades in the last 7 days.
-            # FIX(2026-10-28) - Three root causes corrected:
-            #
-            # ARCHITECTURE: trade_details is the canonical source (KST timestamps).
-            #   trades table stores the same trades in EST (UTC-5) with created_at ~9h earlier.
-            #   Using UNION ALL caused every trade to appear TWICE with different date strings,
-            #   defeating date-based dedup and window filtering.
-            #
-            # Solution: Query trade_details ONLY (canonical KST record).
-            #   trades table used only as fallback for records missing from trade_details
-            #   (identified by matching symbol+round(pnl,2) NOT IN trade_details).
-            #   Window filter: strictly GREATER than 7 days ago AND <= today.
-            #   This avoids boundary-day overlap between consecutive weekly reports.
+            # NOTE: trade_details.created_at and trades.exit_time are KST;
+            #       trades.created_at is SQLite CURRENT_TIMESTAMP (UTC) -> normalize (+9h) before US Eastern offset!
             cursor.execute("""
                 SELECT symbol, side, price, quantity, pnl, pnl_pct, 
                        COALESCE(reason, '') as reason, 
@@ -94,14 +92,13 @@ class WeeklyAIReportGenerator:
                     
                     UNION ALL
                     
-                    -- Fallback: trades table, only rows NOT already in trade_details
-                    -- (match by symbol + rounded pnl to handle floating point)
+                    -- Fallback: trades table (prefer KST exit_time; convert UTC created_at +9h)
                     SELECT t.symbol, t.side, t.price, t.quantity, t.pnl, t.pnl_pct,
-                           t.reason, COALESCE(t.created_at, t.exit_time) as created_at
+                           t.reason, COALESCE(t.exit_time, datetime(t.created_at, '+9 hours')) as created_at
                     FROM trades t
                     WHERE t.side = 'SELL'
-                      AND date(COALESCE(t.created_at, t.exit_time), ?) > date(?, '-7 days')
-                      AND date(COALESCE(t.created_at, t.exit_time), ?) <= date(?)
+                      AND date(COALESCE(t.exit_time, datetime(t.created_at, '+9 hours')), ?) > date(?, '-7 days')
+                      AND date(COALESCE(t.exit_time, datetime(t.created_at, '+9 hours')), ?) <= date(?)
                       AND NOT EXISTS (
                           SELECT 1 FROM trade_details td
                           WHERE td.symbol = t.symbol
@@ -337,6 +334,14 @@ class WeeklyAIReportGenerator:
         except Exception:
             pass
 
+        # Build Closed Trades Breakdown block
+        trades_lines = []
+        for tr in stats["trades_list"][:10]:
+            tr_emoji = "🟢" if tr["pnl"] >= 0 else "🔴"
+            tr_sign = "+" if tr["pnl"] >= 0 else ""
+            trades_lines.append(f"  {tr_emoji} <b>{tr['symbol']}</b> ({tr['date']}): <b>{tr_sign}${tr['pnl']:.2f}</b> ({tr_sign}{tr['pnl_pct']:.2f}%)")
+        trades_block_str = "\n".join(trades_lines) if trades_lines else "  • 해당 기간 청산 내역 없음"
+
         # Build Complete Telegram HTML Card
         report_html = (
             f"📜 <b>[주간 AI 퀀트 운용 보고서]</b>\n"
@@ -347,6 +352,7 @@ class WeeklyAIReportGenerator:
             f"📊 <b>승률 (Win Rate)</b>: <b>{stats['win_rate']}%</b>\n"
             f"⚖️ <b>Profit Factor</b>: <b>{stats['profit_factor']}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
+            f"📋 <b>[주간 청산 내역]</b>:\n{trades_block_str}\n\n"
             f"🥇 <b>주간 최우수 종목</b>: {best_str}\n"
             f"🛡️ <b>주간 손절 방어 종목</b>: {worst_str}\n\n"
             f"💼 <b>현재 보유 포지션</b>:\n{pos_str}\n\n"
