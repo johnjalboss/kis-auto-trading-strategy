@@ -1072,6 +1072,63 @@ class StrategyEngine:
         except Exception as _vcp_err:
             logger.debug("VCP check skipped for {}: {}", symbol, _vcp_err)
 
+        # ── Setup L: 기관급 지지/저항(Support/Resistance) & 옵션 콜월 천장 가드 ──────
+        sr_bonus_tag = ""
+        if not is_inverse:
+            try:
+                from support_resistance import SupportResistanceAnalyzer
+                _sr_res = SupportResistanceAnalyzer().analyze_df(symbol, df_daily, current_price_override=current_price)
+                if _sr_res and _sr_res.current_price > 0:
+                    _strong_res = [r for r in _sr_res.resistances if r.strength >= 2]
+                    _nearest_res = _strong_res[0] if _strong_res else _sr_res.nearest_resistance
+                    _nearest_sup = _sr_res.nearest_support
+
+                    _dist_res = ((_nearest_res.price - current_price) / current_price) if _nearest_res else 0.10
+                    _dist_sup = ((current_price - _nearest_sup.price) / current_price) if _nearest_sup else 0.03
+                    _sr_rr = _dist_res / max(_dist_sup, 0.008)
+
+                    # Block buying right underneath a major resistance ceiling without breakout volume
+                    _has_vol_breakout = (vol_ratio_today >= 1.35) or is_vcp_breakout or is_gap_and_hold
+                    if _nearest_res and 0.0 <= _dist_res <= 0.015 and not _has_vol_breakout and _sr_rr < 1.3:
+                        logger.info(
+                            "🚫 [RESISTANCE_CEILING_GUARD] {} rejected: ${:.2f} is {:.1%} below {} resistance ${:.2f} (R:R {:.2f}, RVOL {:.2f}x < 1.35x)",
+                            symbol, current_price, _dist_res, _nearest_res.source, _nearest_res.price, _sr_rr, vol_ratio_today
+                        )
+                        return EntrySignal(
+                            "HOLD", 0,
+                            f"RESISTANCE_CEILING_GUARD: Blocked {_dist_res:.1%} below {_nearest_res.source} resistance ${_nearest_res.price:.2f} (R:R {_sr_rr:.2f}, RVOL {vol_ratio_today:.2f}x)",
+                            current_price
+                        )
+
+                    # Check Options GEX Call Wall resistance ceiling
+                    try:
+                        from dealer_gex_radar import DealerGEXRadar
+                        _gex_sr = DealerGEXRadar().analyze(symbol)
+                        _call_wall = float(_gex_sr.get('call_wall', 0.0) or 0.0)
+                        if (not _gex_sr.get('is_synthetic', True)) and (not _gex_sr.get('is_thin_options', True)) and _call_wall > current_price:
+                            _dist_cw = (_call_wall - current_price) / current_price
+                            if 0.0 <= _dist_cw <= 0.010 and vol_ratio_today < 1.40:
+                                logger.info(
+                                    "🚫 [CALL_WALL_CEILING_GUARD] {} rejected: ${:.2f} pinned {:.1%} below Call Wall ${:.2f} (RVOL {:.2f}x)",
+                                    symbol, current_price, _dist_cw, _call_wall, vol_ratio_today
+                                )
+                                return EntrySignal(
+                                    "HOLD", 0,
+                                    f"CALL_WALL_CEILING_GUARD: Pinned {_dist_cw:.1%} below GEX Call Wall ${_call_wall:.2f}",
+                                    current_price
+                                )
+                    except Exception:
+                        pass
+
+                    # Reward strong Support + favorable Support-to-Resistance Risk/Reward
+                    if _nearest_sup and _dist_sup <= 0.025 and _dist_res >= 0.035 and _sr_rr >= 1.8:
+                        confidence += 6
+                        sr_bonus_tag = f" | SR_SUPPORT(${_nearest_sup.price:.2f}, RR:{_sr_rr:.1f})"
+                        logger.info("🛡️ [SUPPORT_RR_BONUS] {} near {} support ${:.2f} (-{:.1%}), R:R {:.1f}:1 -> +6pts",
+                                    symbol, _nearest_sup.source, _nearest_sup.price, _dist_sup, _sr_rr)
+            except Exception as _sr_chk_err:
+                logger.debug("S/R entry guard skipped for {}: {}", symbol, _sr_chk_err)
+
         # ── 설정 우선순위 결정 (가장 강한 신호부터) ─────────────────────
         setup_reason = ""
         if is_moc_drive:
@@ -1117,7 +1174,9 @@ class StrategyEngine:
         if not filter_res['passed']:
             return EntrySignal("HOLD", confidence, f"Failed entry filters: {', '.join(filter_res['failed'])}", current_price)
 
-        # Volume verification tag
+        # Volume & S/R verification tags
+        if sr_bonus_tag:
+            setup_reason += sr_bonus_tag
         vol_recent = float(df_daily['Volume'].iloc[-1])
         vol_avg = float(df_daily['Volume'].iloc[:-1].mean())
         if vol_avg > 0 and vol_recent > vol_avg * 1.4:
@@ -1333,12 +1392,41 @@ class StrategyEngine:
             return ExitSignal("HOLD", "No position", 0)
         
         pos = self._positions[symbol]
+        orig_high = getattr(pos, 'high_since_entry', pos.entry_price)
+        orig_low = getattr(pos, 'low_since_entry', pos.entry_price)
+        orig_stop = getattr(pos, 'stop_price', 0.0)
         
         df = self.fetch_data(symbol)
         if df is None:
-            # [FIX] Even without full data, enforce hard stop loss using realtime_price
-            if realtime_price and realtime_price > 0 and pos.stop_price > 0:
-                if realtime_price <= pos.stop_price:
+            # [FIX] Even without full data, track high/low, enforce ProfitLock and hard stop loss using realtime_price
+            if realtime_price and realtime_price > 0:
+                pos.high_since_entry = max(orig_high, realtime_price)
+                pos.low_since_entry = min(orig_low, realtime_price) if orig_low > 0 else realtime_price
+                try:
+                    from profit_locking_stop import ProfitLockingStopEngine
+                    pl_res = ProfitLockingStopEngine().evaluate_profit_lock(
+                        symbol=symbol,
+                        entry_price=pos.entry_price,
+                        current_price=realtime_price,
+                        high_since_entry=pos.high_since_entry,
+                        atr=getattr(pos, 'atr_at_entry', 0.0)
+                    )
+                    pl_stop = float(pl_res.get('stop_price', 0.0) or 0.0)
+                    pl_type = str(pl_res.get('type', ''))
+                    if ("Lock" in pl_type or "Breakeven" in pl_type) and pl_stop > getattr(pos, 'stop_price', 0.0):
+                        pos.stop_price = pl_stop
+                        pos.trailing_stop = max(getattr(pos, 'trailing_stop', 0.0), pl_stop)
+                    if pl_res.get('should_exit'):
+                        return ExitSignal("SELL", pl_res['reason'], realtime_price)
+                except Exception:
+                    pass
+                if pos.high_since_entry != orig_high or pos.low_since_entry != orig_low or pos.stop_price != orig_stop:
+                    try:
+                        from database import get_database
+                        get_database().update_position_tracking(symbol, pos.high_since_entry, pos.stop_price, low_since_entry=pos.low_since_entry)
+                    except Exception:
+                        pass
+                if pos.stop_price > 0 and realtime_price <= pos.stop_price:
                     logger.warning("[EMERGENCY_STOP_NO_DATA] {} stop triggered: price={:.2f} <= stop={:.2f}",
                                    symbol, realtime_price, pos.stop_price)
                     return ExitSignal("SELL", f"HARD_STOP_NO_DATA: {realtime_price:.2f}<={pos.stop_price:.2f}", realtime_price)
@@ -1372,6 +1460,11 @@ class StrategyEngine:
                 high_since_entry=pos.high_since_entry,
                 atr=getattr(pos, 'atr_at_entry', 0.0)
             )
+            pl_stop = float(pl_res.get('stop_price', 0.0) or 0.0)
+            pl_type = str(pl_res.get('type', ''))
+            if ("Lock" in pl_type or "Breakeven" in pl_type) and pl_stop > getattr(pos, 'stop_price', 0.0):
+                pos.stop_price = pl_stop
+                pos.trailing_stop = max(getattr(pos, 'trailing_stop', 0.0), pl_stop)
             if pl_res['should_exit']:
                 return ExitSignal("SELL", pl_res['reason'], cur_price)
         except Exception as _pl_err:
@@ -1451,12 +1544,11 @@ class StrategyEngine:
             logger.error("🚨 [DATA_GLITCH_GUARD] Price is 0 for {}. Aborting exit check to prevent false stop-loss!", symbol)
             return ExitSignal("HOLD", "Data glitch: Price unavailable", 0)
         
-        # Update tracking (MFE & MAE)
-        old_high = pos.high_since_entry
-        old_low = getattr(pos, 'low_since_entry', pos.entry_price)
+        # Update tracking (MFE & MAE) — compare against pre-tick orig_high/orig_low/orig_stop so DB persists!
         pos.high_since_entry = max(pos.high_since_entry, price)
-        pos.low_since_entry = min(old_low, price) if old_low > 0 else price
-        if pos.high_since_entry != old_high or pos.low_since_entry != old_low:
+        curr_low = getattr(pos, 'low_since_entry', pos.entry_price)
+        pos.low_since_entry = min(curr_low, price) if curr_low > 0 else price
+        if pos.high_since_entry != orig_high or pos.low_since_entry != orig_low or pos.stop_price != orig_stop:
             try:
                 from database import get_database
                 db_mgr = get_database()
@@ -1817,8 +1909,8 @@ class StrategyEngine:
         pnl_pct_high = (pos.high_since_entry - pos.entry_price) / pos.entry_price
 
         # [USER DIRECTIVE PROFIT PRESERVATION ENGINE]
-        # Active once peak reaches +2.5%. Guarantees at least +1.5% NET profit in pocket (accounting for slippage & fees)!
-        if not pos.half_sold and pnl_pct_high < 0.025:
+        # Active once peak reaches +1.6% (Tier 0.5 Breakeven) and +2.5% (Tier 1 +1.8% Floor -> Net +1.5%)!
+        if not pos.half_sold and pnl_pct_high < 0.016:
             return None
             
         pnl_pct_high = (pos.high_since_entry - pos.entry_price) / pos.entry_price
@@ -1887,9 +1979,14 @@ class StrategyEngine:
         if breakeven_hook:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.01)
 
-        # Ratchet pos.stop_price upwards as trailing_stop advances
+        # Ratchet pos.stop_price upwards as trailing_stop advances and persist to DB
         if trailing_stop > getattr(pos, 'stop_price', 0.0):
             pos.stop_price = trailing_stop
+            try:
+                from database import get_database
+                get_database().update_position_tracking(pos.symbol, pos.high_since_entry, pos.stop_price, low_since_entry=getattr(pos, 'low_since_entry', pos.entry_price))
+            except Exception:
+                pass
         
         # Monotonic Non-Decreasing Ratchet: Trailing stop CAN NEVER retreat downwards
         prev_trailing = getattr(pos, 'trailing_stop', 0.0) or 0.0
@@ -2094,7 +2191,7 @@ class StrategyEngine:
                         symbol, new_stop, (new_stop - pos.entry_price) / pos.entry_price * 100.0)
             try:
                 from database import get_database
-                get_database().update_position_tracking(symbol, pos.entry_price, new_stop)
+                get_database().update_position_tracking(symbol, max(pos.entry_price, getattr(pos, 'high_since_entry', pos.entry_price)), new_stop, low_since_entry=getattr(pos, 'low_since_entry', pos.entry_price))
             except Exception as de:
                 logger.debug("DB stop update failed for {}: {}", symbol, de)
     

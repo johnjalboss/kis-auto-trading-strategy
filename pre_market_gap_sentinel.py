@@ -85,6 +85,7 @@ class PreMarketGapSentinel:
 
         now_ny = datetime.now(pytz.timezone('US/Eastern'))
         today_ny = now_ny.date()
+        tz_abbr = "EDT" if bool(now_ny.dst()) else "EST"
 
         for sym in all_symbols:
             try:
@@ -113,7 +114,7 @@ class PreMarketGapSentinel:
                     df_intra = t.history(period="1d", interval="1m", prepost=True)
                     if df_intra is not None and not df_intra.empty:
                         last_price = float(df_intra['Close'].iloc[-1])
-                        quote_time_str = df_intra.index[-1].strftime('%H:%M EDT')
+                        quote_time_str = df_intra.index[-1].strftime(f'%H:%M {tz_abbr}')
                 except Exception as e_i:
                     logger.debug("Intra fetch error for {}: {}", sym, e_i)
 
@@ -166,7 +167,9 @@ class PreMarketGapSentinel:
         res = self.scan_gaps()
         now_dt = datetime.now()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M")
-        now_ny = datetime.now(pytz.timezone('US/Eastern')).strftime("%H:%M EDT")
+        et_now = datetime.now(pytz.timezone('US/Eastern'))
+        tz_abbr = "EDT" if bool(et_now.dst()) else "EST"
+        now_ny = et_now.strftime(f"%H:%M {tz_abbr}")
         is_weekend = now_dt.weekday() in (5, 6)  # Saturday or Sunday
 
         lines = [
@@ -250,5 +253,17 @@ class PreMarketGapSentinel:
             return False
 
 if __name__ == "__main__":
+    import argparse
+    from datetime import time as dtime
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduled", action="store_true", help="Only send if within 30m pre-open ET window (DST-aware)")
+    args = parser.parse_args()
+
+    if args.scheduled:
+        et_now = datetime.now(pytz.timezone('US/Eastern'))
+        if not (dtime(8, 45) <= et_now.time() < dtime(9, 25)):
+            logger.info("Skipping scheduled pre-market alert outside 08:45-09:25 ET window (current ET: {})", et_now.strftime("%Y-%m-%d %H:%M %Z"))
+            raise SystemExit(0)
+
     sentinel = PreMarketGapSentinel()
     sentinel.send_alert()

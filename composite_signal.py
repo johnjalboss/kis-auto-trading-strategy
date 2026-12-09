@@ -386,14 +386,23 @@ class CompositeSignalEngine:
             summary=summary
         )
     
+    def _normalize_ensemble_score(self, category_key: str, raw_sum: float, max_abs: float = 35.0) -> float:
+        """
+        Sqrt-shrinkage + continuous tanh bounding across auto-discovered adapters.
+        Prevents N=25+ adapters from linearly summing to +200 and saturating every stock at +100.
+        """
+        n_adapters = max(1, len(self.analyzers.get(category_key, [])))
+        scale = 40.0 * (n_adapters ** 0.5)
+        return float(max_abs * np.tanh(float(raw_sum) / scale))
+
     def _calculate_macro_score(self, df: pd.DataFrame, symbol: str, **kwargs) -> CategoryScore:
         """Calculate macro environment score"""
-        score = 0
+        score = 0.0
         signals = []
         
         # Async run all MACRO modules (e.g. regime_detector, fed_watch)
         async_score, async_signals = self._run_analyzers_async('macro', df, symbol=symbol, **kwargs)
-        score += async_score
+        score += self._normalize_ensemble_score('macro', async_score, max_abs=35.0)
         signals.extend(async_signals)
 
         # [8-Pillar Realtime Economic Surprise Reactor Integration]
@@ -427,9 +436,9 @@ class CompositeSignalEngine:
         signals = []
         score = 0.0
         
-        # Async run all TECHNICAL modules
+        # Async run all TECHNICAL modules (sqrt-normalized to prevent +100 ceiling saturation)
         async_score, async_signals = self._run_analyzers_async('technical', df, symbol=symbol, **kwargs)
-        score += float(async_score)
+        score += self._normalize_ensemble_score('technical', async_score, max_abs=35.0)
         signals.extend(async_signals)
         
         # 1. Continuous Trend Strength (Tanh of Distance from SMA50)
@@ -492,7 +501,7 @@ class CompositeSignalEngine:
         score = 0.0
         
         async_score, async_signals = self._run_analyzers_async('fundamental', df, symbol=symbol, **kwargs)
-        score += float(async_score)
+        score += self._normalize_ensemble_score('fundamental', async_score, max_abs=35.0)
         signals.extend(async_signals)
         
         # 1. Returns-based Quality (Annualized Sharpe Proxy)
@@ -525,9 +534,9 @@ class CompositeSignalEngine:
         signals = []
         score = 0.0
         
-        # Async run SMART_MONEY modules
+        # Async run SMART_MONEY modules (sqrt-normalized)
         async_score, async_signals = self._run_analyzers_async('smart_money', df, symbol=symbol, **kwargs)
-        score += float(async_score)
+        score += self._normalize_ensemble_score('smart_money', async_score, max_abs=35.0)
         signals.extend(async_signals)
 
         # 1. 13F Institutional Sponsorship & Short Squeeze Radar
@@ -610,7 +619,7 @@ class CompositeSignalEngine:
         score = 0.0
         
         async_score, async_signals = self._run_analyzers_async('sentiment', df, symbol=symbol, **kwargs)
-        score += float(async_score)
+        score += self._normalize_ensemble_score('sentiment', async_score, max_abs=35.0)
         signals.extend(async_signals)
         
         # Volatility Contraction Pattern (VCP) Detection:

@@ -106,7 +106,7 @@ class ProfitLockingStop:
                 "reason": f"PROFIT_LOCK_EXIT: {prot_type} triggered at ${current_price:.2f} (Lock Floor: ${stop_price:.2f}, PnL: {pnl_pct:+.1f}%)"
             }
 
-        return {"should_exit": False, "reason": "HOLD", "stop_price": stop_price}
+        return {"should_exit": False, "reason": "HOLD", "stop_price": stop_price, "type": prot_type}
 
 ProfitLockingStopEngine = ProfitLockingStop
 

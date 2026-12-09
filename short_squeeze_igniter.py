@@ -48,9 +48,8 @@ class ShortSqueezeIgniter:
         shares_short = 0.0
 
         try:
-            ticker = yf.Ticker(symbol)
-            info = ticker.fast_info if hasattr(ticker, 'fast_info') else {}
-            # Fallback to general info if available
+            orig_yf = getattr(yf, '_original_yf_Ticker', yf.Ticker)
+            ticker = orig_yf(symbol)
             raw_info = getattr(ticker, 'info', {}) or {}
 
             short_pct = raw_info.get('shortPercentOfFloat', 0.0) or 0.0
@@ -66,17 +65,15 @@ class ShortSqueezeIgniter:
         is_candidate = False
         reason = "Normal short interest profile"
 
-        if short_pct >= 15.0 and (dtc >= 3.5 or rvol >= 1.8):
-            score_bonus = +20
+        # Strict criteria: short squeeze is rare — require high SI AND both DTC + breakout volume (no free points for missing/low SI)
+        if short_pct >= 15.0 and dtc >= 3.5 and rvol >= 1.8:
+            score_bonus = +12
             is_candidate = True
             reason = f"🚀 [SHORT_SQUEEZE_IGNITION] High Short Interest ({short_pct:.1f}%), DTC {dtc:.1f}d, RVOL {rvol:.1f}x"
-        elif short_pct >= 8.0 and dtc >= 4.0:
-            score_bonus = +10
+        elif short_pct >= 10.0 and dtc >= 4.0 and rvol >= 1.4:
+            score_bonus = +5
             is_candidate = True
             reason = f"⚡ [SHORT_COVERING_PRESSURE] Moderate Short ({short_pct:.1f}%), High DTC ({dtc:.1f}d)"
-        elif dtc >= 5.0:
-            score_bonus = +5
-            reason = f"DTC elevated ({dtc:.1f}d) - Extended covering needed"
 
         sig = SqueezeSignal(
             symbol=symbol,

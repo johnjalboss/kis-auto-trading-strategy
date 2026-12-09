@@ -1448,12 +1448,12 @@ class BotOrchestrator:
                             if pnl_pct < loss_limit:
                                 continue
                         
-                        # Re-score existing position
+                        # Re-score existing position (skip upgrade evaluation if rescore fails — never assume 0!)
                         try:
                             existing_signal = engine.analyze(sym)
                             existing_score = existing_signal.composite_score
                         except Exception:
-                            existing_score = 0
+                            continue
                         
                         # [FIX] PnL-adjusted scoring: penalize losing positions
                         # A stock that's -3% down should score lower for hold purposes

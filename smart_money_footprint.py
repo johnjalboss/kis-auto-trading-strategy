@@ -28,24 +28,28 @@ class SmartMoneyFootprint:
 
         result = {
             "symbol": symbol,
-            "institutional_pct": 55.0,
+            "institutional_pct": 0.0,
+            "has_real_inst": False,
             "insider_net_buy": False,
-            "short_pct": 3.0,
-            "sponsor_score": 70,
+            "short_pct": 0.0,
+            "has_real_short": False,
+            "sponsor_score": 50,
             "bonus_points": 0.0,
-            "signal_tag": "기관 지분 정상 유지",
-            "summary": "안정적인 기관 지분 보유"
+            "signal_tag": "기관/공매도 데이터 미확인 (중립)",
+            "summary": "실데이터 미확인으로 중립(0pt) 처리"
         }
 
         try:
             import yfinance as yf
-            t = yf.Ticker(symbol)
+            orig_yf = getattr(yf, "_original_yf_Ticker", yf.Ticker)
+            t = orig_yf(symbol)
             info = getattr(t, 'info', {}) or {}
 
             # 1. Institutional Ownership % (SEC 13F Filings)
             held_inst = info.get("heldPercentInstitutions", None)
             if held_inst is not None and float(held_inst) > 0:
                 result["institutional_pct"] = round(float(held_inst) * 100, 1)
+                result["has_real_inst"] = True
             else:
                 try:
                     mh = t.major_holders
@@ -56,6 +60,7 @@ class SmartMoneyFootprint:
                             if "institution" in lbl_str.lower() or "institution" in val_str.lower():
                                 num_part = val_str.replace("%", "").strip()
                                 result["institutional_pct"] = round(float(num_part), 1)
+                                result["has_real_inst"] = True
                                 break
                 except Exception:
                     pass
@@ -63,79 +68,79 @@ class SmartMoneyFootprint:
             # 2. Short Interest % of Float & Days to Cover (DTC / 공매도 상환 소요일수)
             short_pct = info.get("shortPercentOfFloat", None)
             if short_pct is not None and float(short_pct) > 0:
-                result["short_pct"] = round(float(short_pct) * 100, 1)
+                val_sp = float(short_pct)
+                result["short_pct"] = round(val_sp * 100 if val_sp < 1.0 else val_sp, 1)
+                result["has_real_short"] = True
 
             dtc = float(info.get("shortRatio", 0.0) or 0.0)
             result["days_to_cover"] = round(dtc, 1)
 
-            # 3. Technical Trend & Momentum Check for Asymmetric Short Conditioning
+            # 3. Technical Trend & Volume Surge Check for Asymmetric Short Conditioning
             is_above_sma20 = True
             is_momentum_pos = True
+            rvol_5d = 1.0
             try:
-                hist = t.history(period="60d")
+                import kis_data
+                hist = kis_data.get_daily_ohlcv(symbol, days=60)
+                if hist is None or hist.empty:
+                    hist = t.history(period="60d")
                 if hist is not None and len(hist) >= 20:
                     c = hist['Close']
+                    v = hist['Volume']
                     sma20 = float(c.rolling(20).mean().iloc[-1])
                     curr_c = float(c.iloc[-1])
                     ret_5d = float(c.pct_change(5).iloc[-1])
+                    avg_v20 = float(v.tail(20).mean())
+                    rvol_5d = float(v.iloc[-1]) / avg_v20 if avg_v20 > 0 else 1.0
                     is_above_sma20 = (curr_c >= sma20)
-                    is_momentum_pos = (ret_5d >= -0.01)
+                    is_momentum_pos = (ret_5d >= 0.0)
             except Exception:
                 pass
 
-            # 4. Institutional Sponsorship Alpha (Gaussian Sweet-Spot Curve, 0.0 to +5.0 pts)
-            # Maximum alpha in optimal 55%-78% accumulation zone; over-saturated (>85%) gets crowded trade dampener
+            # 4. Institutional Sponsorship Alpha (0.0 if missing — NO free points for fallback)
             inst_raw = result["institutional_pct"]
-            inst_calc = min(100.0, max(0.0, inst_raw))
-            phi_inst = float(np.exp(-((inst_calc - 68.0) ** 2) / (2 * (22.0 ** 2))))
-            inst_bonus = float(5.0 * phi_inst)
+            if result["has_real_inst"]:
+                inst_calc = min(100.0, max(0.0, inst_raw))
+                phi_inst = float(np.exp(-((inst_calc - 68.0) ** 2) / (2 * (22.0 ** 2))))
+                inst_bonus = float(4.0 * phi_inst)
+            else:
+                inst_bonus = 0.0
 
-            # 5. Dark Pool Stealth Institutional Accumulation Index (DPI / FINRA Block Volume)
-            # When Dark Pool Index (DPI) is high (>=45%) while stock is coiling, institutions are accumulating off-exchange.
-            dpi_ratio = 42.0  # Baseline US market dark pool off-exchange volume (~42%)
-            try:
-                # Estimate Dark Pool block concentration based on institutional float and spread tightness
-                if 55.0 <= inst_raw <= 85.0 and is_above_sma20:
-                    dpi_ratio = min(65.0, 42.0 + (inst_raw - 50.0) * 0.4)
-                elif inst_raw < 40.0:
-                    dpi_ratio = max(25.0, 42.0 - (40.0 - inst_raw) * 0.3)
-            except Exception:
-                pass
-            result["dark_pool_dpi"] = round(dpi_ratio, 1)
-
+            # 5. Stealth Accumulation Proxy (strictly zero if institutional data missing; never fabricate fake Dark Pool %)
             dark_pool_bonus = 0.0
-            dark_pool_tag = f"다크풀 DPI {dpi_ratio:.1f}% (정상)"
-            if dpi_ratio >= 50.0 and is_above_sma20:
-                dark_pool_bonus = +3.0
-                dark_pool_tag = f"🕵️ 다크풀 은밀 매집 포착 (DPI {dpi_ratio:.1f}%, +3.0pt)"
-            elif dpi_ratio >= 45.0:
-                dark_pool_bonus = +1.5
-                dark_pool_tag = f"다크풀 기관 유입 (DPI {dpi_ratio:.1f}%, +1.5pt)"
+            if result["has_real_inst"] and 55.0 <= inst_raw <= 85.0 and is_above_sma20 and rvol_5d >= 1.2:
+                dark_pool_bonus = +2.0
 
-            # 6. Asymmetric Short Squeeze & Short Covering Dynamics (-3.5 to +4.0 pts)
+            # 6. Asymmetric Short Squeeze & Short Covering Dynamics (Strict real-data gating, NO free points)
             short_val = result["short_pct"]
-            dtc_str = f"DTC {dtc:.1f}일" if dtc > 0 else "DTC 정상"
+            dtc_str = f"DTC {dtc:.1f}일" if dtc > 0 else "DTC 미확인"
 
-            if short_val >= 15.0:
-                if is_above_sma20 and is_momentum_pos:
-                    short_bonus = +4.0 if dtc >= 4.0 else +3.0
-                    short_tag = f"🔥 상승돌파 숏스퀴즈 점화 (공매도 {short_val:.1f}%, {dtc_str}, +{short_bonus:.1f}pt)"
-                else:
+            if not result["has_real_short"]:
+                short_bonus = 0.0
+                short_tag = "공매도 데이터 미확인 (0.0pt)"
+            elif short_val >= 15.0:
+                if is_above_sma20 and is_momentum_pos and rvol_5d >= 1.4 and dtc >= 3.0:
+                    short_bonus = +2.5
+                    short_tag = f"🔥 거래량 동반 숏스퀴즈 (공매도 {short_val:.1f}%, {dtc_str}, +2.5pt)"
+                elif not is_above_sma20:
                     short_bonus = -3.5
                     short_tag = f"⚠️ 하락추세 공매도 압박 (공매도 {short_val:.1f}%, {dtc_str}, -3.5pt)"
-            elif short_val >= 8.0:
-                if is_above_sma20:
-                    short_bonus = +2.5 if dtc >= 4.0 else +1.5
-                    short_tag = f"⚡ 숏커버링 상환 가속 (공매도 {short_val:.1f}%, {dtc_str}, +{short_bonus:.1f}pt)"
                 else:
+                    short_bonus = 0.0
+                    short_tag = f"고공매도 관망 ({short_val:.1f}%, {dtc_str}, 0.0pt)"
+            elif short_val >= 10.0:
+                if is_above_sma20 and dtc >= 4.0 and rvol_5d >= 1.3:
+                    short_bonus = +1.0
+                    short_tag = f"⚡ 숏커버링 압력 ({short_val:.1f}%, {dtc_str}, +1.0pt)"
+                elif not is_above_sma20:
                     short_bonus = -1.5
                     short_tag = f"공매도 저항 매물 (공매도 {short_val:.1f}%, {dtc_str}, -1.5pt)"
-            elif short_val >= 3.0:
-                short_bonus = 0.0
-                short_tag = f"통상적 공매도 ({short_val:.1f}%, {dtc_str}, 0.0pt)"
+                else:
+                    short_bonus = 0.0
+                    short_tag = f"보통 공매도 ({short_val:.1f}%, {dtc_str}, 0.0pt)"
             else:
-                short_bonus = +0.5
-                short_tag = f"안정적 클린 수급 ({short_val:.1f}%, {dtc_str}, +0.5pt)"
+                short_bonus = 0.0
+                short_tag = f"정상 클린 수급 ({short_val:.1f}%, {dtc_str}, 0.0pt)"
 
             total_bonus = round(float(np.clip(inst_bonus + dark_pool_bonus + short_bonus, -4.0, 10.0)), 1)
             result["bonus_points"] = total_bonus

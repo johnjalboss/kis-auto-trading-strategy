@@ -245,6 +245,19 @@ class DailySettlementReporter:
             return False
 
 if __name__ == "__main__":
+    import argparse
+    import pytz
+    from datetime import time as dtime
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduled", action="store_true", help="Only send if right after 16:00 ET market close (DST-aware)")
+    args = parser.parse_args()
+
+    if args.scheduled:
+        et_now = datetime.now(pytz.timezone('US/Eastern'))
+        if not (dtime(16, 0) <= et_now.time() < dtime(16, 45)):
+            logger.info("Skipping scheduled daily settlement outside 16:00-16:45 ET window (current ET: {})", et_now.strftime("%Y-%m-%d %H:%M %Z"))
+            raise SystemExit(0)
+
     rep = DailySettlementReporter()
     rep.send_daily_report_to_telegram()
 

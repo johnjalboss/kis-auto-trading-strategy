@@ -180,17 +180,19 @@ class UnifiedQuantScoringEngine:
         # -------------------------------------------------------------
         p2_signals = []
 
-        # 2.1 13F Institutional Sponsorship
+        # 2.1 13F Institutional Sponsorship (only when verified real data exists; 0.0 if missing)
         phi_inst = 0.0
+        sm_res = {}
         try:
             from smart_money_footprint import SmartMoneyFootprint
             sm_res = SmartMoneyFootprint().analyze_ticker(symbol)
-            inst_pct = float(sm_res.get('institutional_pct', 50.0))
-            inst_clamped = min(100.0, max(0.0, inst_pct))
-            phi_inst = float(np.exp(-((inst_clamped - 68.0) ** 2) / (2 * (22.0 ** 2))))
-            p2_signals.append(0.60 * phi_inst)
-            if inst_pct >= 40.0:
-                breakdown.append(f"• [기관 지분 스폰서십(13F)] {inst_pct:.1f}% (기여 {phi_inst*5.0*0.60:+.1f}pt)")
+            if sm_res.get('has_real_inst', False):
+                inst_pct = float(sm_res.get('institutional_pct', 0.0))
+                inst_clamped = min(100.0, max(0.0, inst_pct))
+                phi_inst = float(np.exp(-((inst_clamped - 68.0) ** 2) / (2 * (22.0 ** 2))))
+                p2_signals.append(0.60 * phi_inst)
+                if inst_pct >= 40.0:
+                    breakdown.append(f"• [기관 지분 스폰서십(13F)] {inst_pct:.1f}% (기여 {phi_inst*b_weights['inst']*100*0.60:+.1f}pt)")
         except Exception:
             pass
 
@@ -213,9 +215,11 @@ class UnifiedQuantScoringEngine:
         pillar_details["Institutional_Flow"] = round(p2_composite, 3)
 
         # -------------------------------------------------------------
-        # PILLAR 3: Market Microstructure, Options GEX & Squeeze (Weight: 20.0%)
+        # PILLAR 3: Market Microstructure, GEX, Support/Resistance & Strict Squeeze
+        # Weights: GEX 0.30 + POC 0.25 + OFI 0.20 + S/R R:R 0.15 + Short Squeeze 0.10 = 1.00
         # -------------------------------------------------------------
         p3_signals = []
+        w_micro_pts = b_weights['micro'] * 100.0
 
         # 3.1 Dealer Gamma Exposure (Net GEX & Wall Proximity)
         phi_gex = 0.0
@@ -223,10 +227,11 @@ class UnifiedQuantScoringEngine:
             from options_gamma_engine import get_options_gamma_engine
             gex_data = get_options_gamma_engine().analyze_gex(symbol)
             net_gex = float(gex_data.get('net_gex_millions', 0.0))
-            phi_gex = float(np.tanh(net_gex / 150.0))
-            p3_signals.append(0.35 * phi_gex)
-            if abs(net_gex) >= 5.0 and abs(phi_gex * 30.0 * 0.35) >= 0.5:
-                breakdown.append(f"• [옵션 딜러 GEX 감마] ${net_gex:+,.1f}M ({gex_data.get('gex_regime')}, 기여 {phi_gex*30.0*0.35:+.1f}pt)")
+            if not gex_data.get('is_synthetic', False):
+                phi_gex = float(np.tanh(net_gex / 150.0))
+                p3_signals.append(0.30 * phi_gex)
+                if abs(net_gex) >= 5.0 and abs(phi_gex * w_micro_pts * 0.30) >= 0.4:
+                    breakdown.append(f"• [옵션 딜러 GEX 감마] ${net_gex:+,.1f}M ({gex_data.get('gex_regime')}, 기여 {phi_gex*w_micro_pts*0.30:+.1f}pt)")
         except Exception:
             pass
 
@@ -235,44 +240,70 @@ class UnifiedQuantScoringEngine:
         try:
             from volume_profile_poc import VolumeProfilePOCEngine
             vp_res = VolumeProfilePOCEngine().analyze(df, symbol)
-            if vp_res.get('is_poc_bounce', False):
-                phi_poc = 0.85
-                breakdown.append(f"• [매물대 POC 지지 반등] {vp_res.get('poc_price', 0.0):.2f} 지지 확인 (기여 {phi_poc*30.0*0.25:+.1f}pt)")
-            else:
-                dist_poc = float(vp_res.get('dist_from_poc_pct', 5.0))
-                phi_poc = float(np.exp(-abs(dist_poc) / 3.0) * 1.5 - 0.5)
-            p3_signals.append(0.25 * phi_poc)
-        except Exception:
-            pass
-
-        # 3.3 Asymmetric Trend-Conditioned Short Squeeze
-        phi_short = 0.0
-        try:
-            short_pct = float(getattr(sm_res, 'get', lambda k, d: d)('short_pct', 3.0)) if 'sm_res' in locals() else 3.0
-            is_above_sma = (p1_composite >= 0.0)
-            if short_pct >= 10.0:
-                if is_above_sma:
-                    phi_short = float(np.tanh((short_pct - 8.0) / 8.0))
-                    breakdown.append(f"• [숏스퀴즈 점화 조건] 공매도 {short_pct:.1f}% + 정배열 (기여 {phi_short*30.0*0.25:+.1f}pt)")
+            if vp_res.get('poc_price', 0.0) > 0:
+                if vp_res.get('is_poc_bounce', False):
+                    phi_poc = 0.85
+                    breakdown.append(f"• [매물대 POC 지지 반등] {vp_res.get('poc_price', 0.0):.2f} 지지 확인 (기여 {phi_poc*w_micro_pts*0.25:+.1f}pt)")
                 else:
-                    phi_short = -float(np.tanh((short_pct - 8.0) / 8.0)) * 1.2
-                    breakdown.append(f"• [공매도 하방 압박] 공매도 {short_pct:.1f}% + 역배열 (기여 {phi_short*30.0*0.25:+.1f}pt)")
-            else:
-                phi_short = 0.1  # Clean low short pressure
-            p3_signals.append(0.25 * phi_short)
+                    dist_poc = float(vp_res.get('dist_from_poc_pct', 5.0))
+                    phi_poc = float(np.exp(-abs(dist_poc) / 3.0) * 1.2 - 0.3)
+                p3_signals.append(0.25 * phi_poc)
         except Exception:
             pass
 
-        # 3.4 Order Flow Imbalance (OFI)
+        # 3.3 Order Flow Imbalance (OFI)
         phi_ofi = 0.0
         try:
             from order_flow_imbalance import OrderFlowImbalanceDetector
             ofi_res = OrderFlowImbalanceDetector().evaluate_ofi(df, symbol)
             ofi_score = float(ofi_res.get('ofi_score', 0.0))
             phi_ofi = float(np.tanh(ofi_score / 15.0))
-            p3_signals.append(0.15 * phi_ofi)
+            p3_signals.append(0.20 * phi_ofi)
             if abs(ofi_score) >= 4.0:
-                breakdown.append(f"• [호가 주문 불균형(OFI)] {ofi_res.get('ofi_regime', 'ACCUMULATION')} (기여 {phi_ofi*30.0*0.15:+.1f}pt)")
+                breakdown.append(f"• [호가 주문 불균형(OFI)] {ofi_res.get('ofi_regime', 'ACCUMULATION')} (기여 {phi_ofi*w_micro_pts*0.20:+.1f}pt)")
+        except Exception:
+            pass
+
+        # 3.4 Support / Resistance Risk-Reward Geometry (Swing + Pivot + HVN)
+        phi_sr = 0.0
+        try:
+            from support_resistance import SupportResistanceAnalyzer
+            sr_res = SupportResistanceAnalyzer().analyze_df(symbol, df)
+            if sr_res and sr_res.current_price > 0 and sr_res.nearest_resistance and sr_res.nearest_support:
+                d_res = (sr_res.nearest_resistance.price - sr_res.current_price) / sr_res.current_price
+                d_sup = (sr_res.current_price - sr_res.nearest_support.price) / sr_res.current_price
+                rr_sr = d_res / max(d_sup, 0.005)
+                if d_res < 0.012:
+                    phi_sr = -0.75  # Right under resistance ceiling -> poor R:R
+                    breakdown.append(f"⚠️ [저항선 근접 주의] 저항 ${sr_res.nearest_resistance.price:.2f} (+{d_res*100:.1f}%) (기여 {phi_sr*w_micro_pts*0.15:+.1f}pt)")
+                elif rr_sr >= 2.0 and d_sup <= 0.03:
+                    phi_sr = +0.85  # Near support with ample upside room
+                    breakdown.append(f"• [지지/저항 손익비 우수] R:R {rr_sr:.1f}:1 (지지 ${sr_res.nearest_support.price:.2f}, 기여 {phi_sr*w_micro_pts*0.15:+.1f}pt)")
+                else:
+                    phi_sr = float(np.tanh((rr_sr - 1.5) / 1.5) * 0.5)
+                p3_signals.append(0.15 * phi_sr)
+        except Exception:
+            pass
+
+        # 3.5 Strict Verified Short Squeeze Conditioning (0.0 if data missing or SI < 12%; no free points!)
+        phi_short = 0.0
+        try:
+            has_short = bool(sm_res.get('has_real_short', False)) if isinstance(sm_res, dict) else False
+            short_pct = float(sm_res.get('short_pct', 0.0)) if has_short else 0.0
+            dtc_val = float(sm_res.get('days_to_cover', 0.0)) if has_short else 0.0
+            rvol_last = 1.0
+            if df is not None and len(df) >= 21 and 'Volume' in df.columns:
+                avg_v = float(df['Volume'].iloc[-21:-1].mean())
+                rvol_last = float(df['Volume'].iloc[-1]) / avg_v if avg_v > 0 else 1.0
+            is_above_sma = (p1_composite >= 0.0)
+            if has_short and short_pct >= 15.0:
+                if is_above_sma and rvol_last >= 1.4 and dtc_val >= 3.0:
+                    phi_short = float(np.tanh((short_pct - 12.0) / 10.0))
+                    breakdown.append(f"• [검증된 숏스퀴즈 점화] 공매도 {short_pct:.1f}% / RVOL {rvol_last:.1f}x (기여 {phi_short*w_micro_pts*0.10:+.1f}pt)")
+                elif not is_above_sma:
+                    phi_short = -float(np.tanh((short_pct - 10.0) / 8.0))
+                    breakdown.append(f"• [공매도 하방 압박] 공매도 {short_pct:.1f}% + 역배열 (기여 {phi_short*w_micro_pts*0.10:+.1f}pt)")
+            p3_signals.append(0.10 * phi_short)
         except Exception:
             pass
 

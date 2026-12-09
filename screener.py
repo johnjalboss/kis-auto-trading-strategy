@@ -1398,7 +1398,7 @@ class DynamicScreener:
                 # 20일 이동평균선보다 4.5% 이상 붕 뜬 폭등주는 이미 상투이므로 스크리너에서 원천 제외
                 if sma20_val > 0 and (last_close - sma20_val) / sma20_val > 0.045:
                     logger.debug("OVEREXTENSION_TOP_GUARD: {} +{:.1%} above SMA20 (chasing climax) — skipped",
-                                 symbol, ((last_close - sma20_val) / sma20_val) * 100)
+                                 symbol, (last_close - sma20_val) / sma20_val)
                     return None
 
             # Build info dict from OHLCV data (proxy for yf.Ticker.info)

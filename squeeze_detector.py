@@ -174,16 +174,20 @@ class SqueezeDetector:
         # Short change (if available)
         short_change = 0  # Would need historical SI data
         
-        # Determine squeeze type
-        total_score = (short_score + gamma_score) // 2
+        # Determine squeeze type — never classify as SHORT_SQUEEZE unless verified SI >= 10% and DTC >= 2.0
+        has_real_short_interest = (short_interest_pct >= 0.10 and days_to_cover >= 2.0)
+        if not has_real_short_interest:
+            short_score = 0
+
+        total_score = (short_score + gamma_score) // 2 if has_real_short_interest else (gamma_score // 3)
         
-        if short_score >= 60 and gamma_score >= 60:
+        if has_real_short_interest and short_score >= 60 and gamma_score >= 60:
             squeeze_type = "BOTH"
             signal = "🚀 EXTREME_SQUEEZE_POTENTIAL"
-        elif short_score >= 50:
+        elif has_real_short_interest and short_score >= 50:
             squeeze_type = "SHORT_SQUEEZE"
             signal = "📈 SHORT_SQUEEZE_POTENTIAL"
-        elif gamma_score >= 50:
+        elif gamma_score >= 65 and volume_surge:
             squeeze_type = "GAMMA_SQUEEZE"
             signal = "🎰 GAMMA_SQUEEZE_POTENTIAL"
         else:
@@ -232,9 +236,10 @@ class SqueezeDetector:
             return None
     
     def _fetch_info(self, symbol: str) -> dict:
-        """Fetch stock info"""
+        """Fetch stock info using original yfinance Ticker to preserve short-interest fields"""
         try:
-            ticker = yf.Ticker(symbol)
+            orig_yf = getattr(yf, '_original_yf_Ticker', yf.Ticker)
+            ticker = orig_yf(symbol)
             return ticker.info or {}
         except:
             return {}

@@ -59,6 +59,8 @@ BLACKLIST_PATTERNS = [
     'clean', 'get_logs', 'run_remote', 'sell', 'analyze_', 'backfill_', 'reset_', 'try_',
     'simple_audit', 'deep_audit', 'clean_stale', 'detail_check', 'full_audit', 'full_system_check', 'schema_check', 'apply_patch', 'trace',
     'manual_analyze', 'query_pltd', 'refresh_universe', 'find_nonstandard_params', 'get_sigs', 'parse_results', 'repair_imports', 'price_debug', 'parse_logs',
+    # Reporting, Settlement, and Diagnostic scripts that must never be auto-imported
+    'send_', 'daily_settlement', 'weekly_ai_report', 'daily_quant_report', 'settlement', 'eod_', 'weekly_audit', 'search_send',
     # Macro/Regime engines - run by orchestrator, not individual stock signal adapters
     'correlation_regime', 'hidden_markov_regime', 'global_macro', 'geopolitical',
     'fed_watch', 'vix_structure', 'economic_calendar', 'intermarket', 'sector_rotator', 'sector_rotation',
@@ -68,12 +70,19 @@ BLACKLIST_PATTERNS = [
     'cost_model', 'dynamic_scaling', 'kelly_criterion', 'position_sizer',
     'tax_optimizer', 'portfolio', 'drawdown_controller', 'exit_optimizer',
     'auto_compound', 'fx_risk', 'hedge_manager',
-    # Utility and verification scripts that shouldn't be loaded as adapters
+    # Utility, builder, patch, and verification scripts that shouldn't be loaded as adapters
     'validate', 'ultimate_module_check', 'auto_tuner', 'chart_generator',
     'research_discovery', 'release_valuation_fix', 'scan_overseas_apis',
     'trigger_reports_server', 'download_log', 'print_report', 'query_db',
     'sentinel', 'integrity', 'codebase', 'seed', 'settlement', 'reporter',
-    'notebook', 'mortem', 'receipt', 'telegram', 'watchdog', 'audit'
+    'notebook', 'mortem', 'receipt', 'telegram', 'watchdog', 'audit',
+    'build_', 'update_', 'apply_', 'sync_', 'tmp_', 'insert_', 'patch_', 'migrate_',
+    'find_', 'search_', 'start_', 'push_', 'query_', 'list_', 'show_', 'compare_',
+    'diagnose_', 'reconcile_', 'restore_', 'export_', 'create_', 'add_', 'remove_',
+    'count_', 'measure_', 'simulate_', 'eval_', 'clean_', 'purge_', 'reset_',
+    'investigate_', 'unit_', 'vps_', 'backup_', 'db_',
+    # Uncalibrated raw short-squeeze adders (handled cleanly inside UnifiedQuantScoringEngine)
+    'short_squeeze', 'squeeze_detector'
 ]
 
 # Modules that are pure infrastructure — loaded by orchestrator, never signal adapters
@@ -372,7 +381,7 @@ def _discover_adapters() -> List:
         
         try:
             module = importlib.import_module(mod_name)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             failed_modules.append((mod_name, str(e)[:60]))
             continue
         

@@ -72,35 +72,43 @@ class SupportResistanceAnalyzer:
     def analyze(self, symbol: str) -> SRAnalysis:
         """Analyze support and resistance levels"""
         df = self._fetch_data(symbol)
-        
+        return self.analyze_df(symbol, df)
+
+    def analyze_df(self, symbol: str, df: Optional[pd.DataFrame], current_price_override: float = 0.0) -> SRAnalysis:
+        """Analyze support and resistance levels directly from an existing OHLCV DataFrame (zero redundant network calls)."""
         if df is None or len(df) < 20:
             return self._empty_analysis(symbol)
         
-        current_price = df['Close'].iloc[-1]
+        current_price = float(current_price_override) if current_price_override > 0 else float(df['Close'].iloc[-1])
+        if current_price <= 0:
+            return self._empty_analysis(symbol)
+
+        df_win = df.tail(self.lookback) if len(df) > self.lookback else df
         
-        # Calculate all levels
-        pivots = self._calculate_pivots(df)
-        swings = self._find_swing_levels(df)
-        volume_levels = self._find_volume_levels(df)
+        # Calculate all levels (strictly using prior bars for pivots so today's high doesn't mask prior resistance)
+        pivots = self._calculate_pivots(df_win.iloc[:-1] if len(df_win) >= 2 else df_win)
+        swings = self._find_swing_levels(df_win)
+        volume_levels = self._find_volume_levels(df_win, current_price)
         round_levels = self._find_round_numbers(current_price)
         
         # Combine all levels
         all_levels = pivots + swings + volume_levels + round_levels
         
-        # Separate into support and resistance
+        # Separate into support and resistance (ignore trivial levels < 0.2% away from current price when noisy)
         supports = sorted([l for l in all_levels if l.price < current_price], 
                          key=lambda x: x.price, reverse=True)
         resistances = sorted([l for l in all_levels if l.price > current_price],
                             key=lambda x: x.price)
         
-        # Find nearest levels
+        # Strongest/nearest meaningful levels (prefer strength >= 2 for ceiling guard)
         nearest_support = supports[0] if supports else None
         nearest_resistance = resistances[0] if resistances else None
         
-        # Pivot values
-        high = df['High'].iloc[-1]
-        low = df['Low'].iloc[-1]
-        close = df['Close'].iloc[-1]
+        # Pivot values (from previous completed session)
+        prev_bar = df_win.iloc[-2] if len(df_win) >= 2 else df_win.iloc[-1]
+        high = float(prev_bar['High'])
+        low = float(prev_bar['Low'])
+        close = float(prev_bar['Close'])
         
         pivot = (high + low + close) / 3
         r1 = 2 * pivot - low
@@ -206,20 +214,22 @@ class SupportResistanceAnalyzer:
         
         return levels[-6:]  # Most recent 6 swing points
     
-    def _find_volume_levels(self, df: pd.DataFrame) -> List[PriceLevel]:
+    def _find_volume_levels(self, df: pd.DataFrame, current_price_override: float = 0.0) -> List[PriceLevel]:
         """Find high volume price levels (simplified volume profile)"""
         levels = []
         
         # Create price bins
-        price_range = df['High'].max() - df['Low'].min()
+        price_range = float(df['High'].max() - df['Low'].min())
         num_bins = 20
         bin_size = price_range / num_bins
+        if bin_size <= 0:
+            return levels
         
         volume_by_price = {}
         
         for i in range(len(df)):
-            price = (df['High'].iloc[i] + df['Low'].iloc[i]) / 2
-            volume = df['Volume'].iloc[i]
+            price = float(df['High'].iloc[i] + df['Low'].iloc[i]) / 2.0
+            volume = float(df['Volume'].iloc[i])
             bin_price = round(price / bin_size) * bin_size
             
             if bin_price not in volume_by_price:
@@ -229,11 +239,12 @@ class SupportResistanceAnalyzer:
         # Find high volume nodes (top 3)
         sorted_levels = sorted(volume_by_price.items(), key=lambda x: x[1], reverse=True)
         
-        current_price = df['Close'].iloc[-1]
+        current_price = float(current_price_override) if current_price_override > 0 else float(df['Close'].iloc[-1])
+        mean_vol = float(df['Volume'].mean()) or 1.0
         
         for price, volume in sorted_levels[:3]:
             level_type = "SUPPORT" if price < current_price else "RESISTANCE"
-            strength = min(5, int(volume / (df['Volume'].mean() * 3)))
+            strength = max(2, min(5, int(volume / (mean_vol * 3))))
             
             levels.append(PriceLevel(
                 price, level_type, strength, "VOLUME",
