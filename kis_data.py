@@ -1207,14 +1207,16 @@ def download(tickers: Union[str, List[str]],
             # Special handling for index symbols
             symbol = ticker_list[0]
             
-            # 지수 심볼 (^VIX, ^TNX 등)은 yfinance로 안전하게 폴백
+            # 지수 심볼 (^VIX, ^VIX3M, ^TNX 등)은 반드시 원본 yfinance(또는 _safe_original_yf_download)로 폴백
             if symbol.startswith("^"):
                 try:
                     import yfinance as _orig_yf
+                    kwargs.setdefault("progress", False)
+                    kwargs.setdefault("timeout", 10)
                     if hasattr(_orig_yf, "_original_yf_download"):
                         df_idx = _orig_yf._original_yf_download(symbol, period=period, interval=interval, **kwargs)
                     else:
-                        df_idx = _orig_yf.download(symbol, period=period, interval=interval, progress=False, **kwargs)
+                        df_idx = _orig_yf.download(symbol, period=period, interval=interval, **kwargs)
                     return df_idx if df_idx is not None else pd.DataFrame()
                 except Exception as _e_idx:
                     logger.debug("Index symbol {} yf download error: {}", symbol, _e_idx)

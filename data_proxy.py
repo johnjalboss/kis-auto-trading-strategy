@@ -92,7 +92,7 @@ def _proxy_download(tickers, *args, **kwargs):
     BYPASS_TICKERS = {
         "KRW=X", "TIP", "HYG", "TLT", "XLI", "XLF",
         "VIXY", "UUP", "LQD", "GLD", "SPY", "QQQ", "IWM", "USO", "BTC-USD", "CL=F",
-        "CPER", "FXY", "EEM", "KBE", "^VIX", "^TNX", "^IRX", "^GSPC", "^DJI", "^IXIC",
+        "CPER", "FXY", "EEM", "KBE", "^VIX", "^VIX3M", "^VVIX", "^TNX", "^IRX", "^GSPC", "^DJI", "^IXIC",
         "XLK", "XLV", "XLC", "XLY", "XLP", "XLE", "XLU", "XLRE", "XLB"
     }
     
@@ -105,12 +105,15 @@ def _proxy_download(tickers, *args, **kwargs):
     cache_key = f"{tickers_key}_{period}_{interval}_{auto_adjust}"
     now = time.time()
     
-    # Check if exact ticker or any ticker in list is a macro/sector bypass ticker
+    # Check if exact ticker, index (^), FX/Futures (=), or crypto (-USD) requires direct yfinance bypass
     if isinstance(tickers, str):
         parsed_syms = [s.strip().upper() for s in tickers.replace(",", " ").split() if s.strip()]
-        is_bypass = any(s in BYPASS_TICKERS for s in parsed_syms)
+        is_bypass = any(s in BYPASS_TICKERS or s.startswith("^") or "=" in s or s.endswith("-USD") for s in parsed_syms)
     elif isinstance(tickers, list):
-        is_bypass = any(str(t).strip().upper() in BYPASS_TICKERS for t in tickers)
+        is_bypass = any(
+            (str(t).strip().upper() in BYPASS_TICKERS) or str(t).strip().startswith("^") or "=" in str(t) or str(t).strip().upper().endswith("-USD")
+            for t in tickers
+        )
     else:
         is_bypass = False
 
@@ -132,10 +135,10 @@ def _proxy_download(tickers, *args, **kwargs):
         if now - timestamp < effective_expiry:
             return cached_df.copy()
             
-    # Get or create lock for this specific cache_key
+    # Get or create re-entrant lock for this specific cache_key (prevents self-deadlock on nested proxy calls)
     with _locks_lock:
         if cache_key not in _download_locks:
-            _download_locks[cache_key] = threading.Lock()
+            _download_locks[cache_key] = threading.RLock()
         lock = _download_locks[cache_key]
         
     with lock:
@@ -752,6 +755,7 @@ class KISTickerProxy:
 # NOTE: Must save as attribute on yf module so kis_data.py can access via
 # hasattr(yf, '_original_yf_Ticker'). Local var alone is NOT accessible there.
 _original_yf_Ticker = yf.Ticker
+yf._original_yf_download = _original_yf_download
 yf._original_yf_Ticker = _original_yf_Ticker
 yf._OriginalTicker = _original_yf_Ticker
 yf.Ticker = KISTickerProxy
