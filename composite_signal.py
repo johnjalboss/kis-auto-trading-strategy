@@ -208,18 +208,27 @@ class CompositeSignalEngine:
             return score, signals
             
         try:
-            for analyzer in pending_analyzers:
-                try:
-                    result = analyzer.analyze(df, **kwargs)
-                    is_dep_inner = getattr(analyzer, 'is_symbol_dependent', True)
-                    cache_key = (getattr(analyzer, 'name', analyzer.__class__.__name__), symbol if is_dep_inner else 'GLOBAL')
-                    with self._cache_lock:
-                        self._cache[cache_key] = (result, now)
-                    score += result.get('score', 0)
-                    signals.extend(result.get('signals', []))
-                except Exception as e:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                future_to_ana = {
+                    executor.submit(analyzer.analyze, df, **kwargs): analyzer
+                    for analyzer in pending_analyzers
+                }
+                for future in concurrent.futures.as_completed(future_to_ana, timeout=PER_ANALYZER_TIMEOUT):
+                    analyzer = future_to_ana[future]
                     ana_name = getattr(analyzer, 'name', analyzer.__class__.__name__)
-                    logger.debug(f"Analyzer {ana_name} raised: {e}")
+                    try:
+                        result = future.result(timeout=1.0)
+                        if isinstance(result, dict):
+                            is_dep_inner = getattr(analyzer, 'is_symbol_dependent', True)
+                            cache_key = (ana_name, symbol if is_dep_inner else 'GLOBAL')
+                            with self._cache_lock:
+                                self._cache[cache_key] = (result, now)
+                            score += result.get('score', 0)
+                            signals.extend(result.get('signals', []))
+                    except Exception as e:
+                        logger.debug(f"Analyzer {ana_name} raised: {e}")
+        except concurrent.futures.TimeoutError:
+            logger.debug(f"Category {category_key} timeout after {PER_ANALYZER_TIMEOUT}s on {symbol}")
         except Exception as e:
             logger.error(f"Exception in Category {category_key} analysis: {e}")
             
@@ -519,10 +528,10 @@ class CompositeSignalEngine:
         # 2. PEAD Post-Earnings Announcement Drift Integration
         try:
             from pead_earnings_radar import PEADEarningsRadar
-            pead = PEADEarningsRadar().analyze_ticker(symbol)
-            if pead.get("is_pead_candidate"):
+            is_pead, surprise_pct = PEADEarningsRadar().check_pead_breakout(symbol)
+            if is_pead:
                 score += 25.0
-                signals.append(f"PEAD_SURPRISE_BEAT (+{pead.get('surprise_pct', 0):.1f}%)")
+                signals.append(f"PEAD_SURPRISE_BEAT (+{surprise_pct:.1f}%)")
         except Exception:
             pass
 
@@ -648,9 +657,10 @@ class CompositeSignalEngine:
         signals = []
         score = 0
         
-        async_score, async_signals = self._run_analyzers_async('risk', df, symbol=symbol, **kwargs)
-        score += async_score
-        signals.extend(async_signals)
+        if self.WEIGHTS.get('risk', 0.0) > 0:
+            async_score, async_signals = self._run_analyzers_async('risk', df, symbol=symbol, **kwargs)
+            score += self._normalize_ensemble_score('risk', async_score, max_abs=35.0)
+            signals.extend(async_signals)
         
         close = df['Close']
         returns = close.pct_change()

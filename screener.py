@@ -1394,9 +1394,8 @@ class DynamicScreener:
                     logger.debug("TREND_TEMPLATE_FILTER: {} price is > 22% below 52W high (falling knife) — skipped", symbol)
                     return None
 
-                # 4. 🛡️ [상투잡기 원천 차단] 20일선 대비 과열 이격 종목 배제
-                # 20일 이동평균선보다 4.5% 이상 붕 뜬 폭등주는 이미 상투이므로 스크리너에서 원천 제외
-                if sma20_val > 0 and (last_close - sma20_val) / sma20_val > 0.045:
+                # 4. 🛡️ [상투잡기 원천 차단] 20일선 대비 과열 이격 종목 배제 (strategy.py +5.0%와 일관성 유지)
+                if sma20_val > 0 and (last_close - sma20_val) / sma20_val > 0.055:
                     logger.debug("OVEREXTENSION_TOP_GUARD: {} +{:.1%} above SMA20 (chasing climax) — skipped",
                                  symbol, (last_close - sma20_val) / sma20_val)
                     return None
@@ -1627,7 +1626,8 @@ class DynamicScreener:
                 recs = adapter.get_recommendations()
                 if symbol in recs:
                     # 탑픽 추천 종목이면 가중치 부여 (Leader Pick = +25, Setup Pick = +15)
-                    theme_radar_bonus = 25 if recs[symbol]["pick_type"] == "LEADER" else 15
+                    pick_str = str(recs[symbol].get("pick_type", "")).upper()
+                    theme_radar_bonus = 25 if "LEADER" in pick_str else 15
                     logger.info("🎯 [THEME_RADAR_BONUS] {} is a Theme Radar {}! Bonus: +{}", 
                                 symbol, recs[symbol]["pick_type"], theme_radar_bonus)
             except Exception as tr_err:

@@ -29,7 +29,7 @@ def load_autotune_overrides():
             with open(f_path, "r", encoding="utf-8") as f:
                 overrides = json.load(f)
             for k, v in overrides.items():
-                if hasattr(config, k) and not isinstance(v, dict):
+                if isinstance(v, (int, float, bool)) and k.isupper():
                     setattr(config, k, v)
             return overrides
         except Exception as e:
@@ -153,6 +153,7 @@ class AutoTuningEngine:
                 SELECT symbol, quantity, price, pnl, pnl_pct, reason, regime, created_at 
                 FROM trades 
                 WHERE side = 'SELL' AND pnl < 0 AND date(created_at) >= ?
+                  AND COALESCE(reason, '') NOT LIKE 'BROKER_LIQUIDATION_RECONCILED%'
                 ORDER BY created_at ASC
             """, (since_date, since_date))
             cur_losses = [dict(r) for r in cur.fetchall()]
@@ -275,6 +276,7 @@ class AutoTuningEngine:
                        mfe_pct, mae_pct, holding_minutes, spread_at_entry, quant_score_at_entry
                 FROM trades 
                 WHERE side = 'SELL' AND date(created_at) >= ?
+                  AND COALESCE(reason, '') NOT LIKE 'BROKER_LIQUIDATION_RECONCILED%'
                 UNION ALL
                 SELECT symbol, side, quantity, price, pnl, pnl_pct, setup_reason as reason, regime, created_at,
                        0.0 as mfe_pct, 0.0 as mae_pct, 0.0 as holding_minutes, 0.0 as spread_at_entry, 80 as quant_score_at_entry
@@ -439,9 +441,9 @@ class AutoTuningEngine:
             cluster_params["MID_VOL_MOMENTUM"]["STOP_LOSS_PCT"] = round(min(0.048, max(0.035, optimal_sl * 1.00)), 3)
             cluster_params["MID_VOL_MOMENTUM"]["TRAILING_ATR"] = round(min(2.6, max(1.6, 1.8 * (cluster_params["MID_VOL_MOMENTUM"]["TAKE_PROFIT_PCT"] / cluster_params["MID_VOL_MOMENTUM"]["STOP_LOSS_PCT"]))), 1)
 
-            # 저변동 방어주: Beta = 0.65x 압축 (노이즈 필터링 및 안정적 마진 보호)
-            cluster_params["LOW_VOL_DEFENSIVE"]["TAKE_PROFIT_PCT"] = round(min(0.120, max(0.070, optimal_tp * 0.70)), 3)
-            cluster_params["LOW_VOL_DEFENSIVE"]["STOP_LOSS_PCT"] = round(min(0.038, max(0.025, optimal_sl * 0.75)), 3)
+            # 저변동 방어주: Beta = 0.65x 압축 (노이즈 필터링 및 안정적 마진 보호, 최소 -3.2% 숨통 확보)
+            cluster_params["LOW_VOL_DEFENSIVE"]["TAKE_PROFIT_PCT"] = round(min(0.120, max(0.075, optimal_tp * 0.75)), 3)
+            cluster_params["LOW_VOL_DEFENSIVE"]["STOP_LOSS_PCT"] = round(min(0.042, max(0.032, optimal_sl * 0.82)), 3)
             cluster_params["LOW_VOL_DEFENSIVE"]["TRAILING_ATR"] = round(min(1.8, max(1.2, 1.4 * (cluster_params["LOW_VOL_DEFENSIVE"]["TAKE_PROFIT_PCT"] / cluster_params["LOW_VOL_DEFENSIVE"]["STOP_LOSS_PCT"]))), 1)
 
             if ic >= 0.25:

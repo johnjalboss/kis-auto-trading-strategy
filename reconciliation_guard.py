@@ -118,8 +118,9 @@ class BrokerPositionReconciliationGuard:
                     exit_p = float(d_avg_p)
                     try:
                         curr_check = kis_data.get_current_price(d_sym)
-                        if curr_check and curr_check > 0:
-                            exit_p = float(curr_check)
+                        px_val = float(curr_check.get("last", 0) or 0) if isinstance(curr_check, dict) else float(curr_check or 0)
+                        if px_val > 0:
+                            exit_p = px_val
                     except Exception:
                         pass
                     
@@ -147,25 +148,28 @@ class BrokerPositionReconciliationGuard:
                 except Exception as _notif_err:
                     logger.debug("Reconciliation trade notification error for {}: {}", d_sym, _notif_err)
 
-        # Extra Guard: Check trades table for unmatched BUY orders whose symbols are no longer in broker
+        # Extra Guard: Check trades table for net unmatched BUY positions whose symbols are no longer in broker
         try:
             cur.execute("""
-                SELECT t.symbol, t.quantity, t.price, t.created_at
+                SELECT t.symbol,
+                       SUM(CASE WHEN t.side = 'BUY' THEN t.quantity ELSE 0 END) as bought_qty,
+                       SUM(CASE WHEN t.side = 'SELL' THEN t.quantity ELSE 0 END) as sold_qty,
+                       AVG(CASE WHEN t.side = 'BUY' THEN t.price END) as avg_buy_px
                 FROM trades t
-                WHERE t.side = 'BUY'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM trades s 
-                      WHERE s.symbol = t.symbol AND s.side = 'SELL' AND s.created_at >= t.created_at
-                  )
+                GROUP BY t.symbol
+                HAVING bought_qty > sold_qty
             """)
             unmatched_buys = cur.fetchall()
-            for u_sym, u_qty, u_buy_price, u_entry_time in unmatched_buys:
-                if u_sym not in broker_symbols:
-                    exit_p = float(u_buy_price)
+            for u_sym, u_bought, u_sold, u_buy_price in unmatched_buys:
+                u_qty = int((u_bought or 0) - (u_sold or 0))
+                u_buy_price = float(u_buy_price or 0.0)
+                if u_sym not in broker_symbols and u_qty > 0 and u_buy_price > 0:
+                    exit_p = u_buy_price
                     try:
                         curr_check = kis_data.get_current_price(u_sym)
-                        if curr_check and curr_check > 0:
-                            exit_p = float(curr_check)
+                        px_val = float(curr_check.get("last", 0) or 0) if isinstance(curr_check, dict) else float(curr_check or 0)
+                        if px_val > 0:
+                            exit_p = px_val
                     except Exception:
                         pass
                     

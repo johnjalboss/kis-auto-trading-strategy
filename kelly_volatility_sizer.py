@@ -39,20 +39,21 @@ class KellyVolatilitySizer:
             vol_scale = self.target_daily_vol / max(0.005, asset_daily_vol)
             vol_scale = max(0.40, min(1.60, vol_scale))  # Cap volatility scaling between 40% and 160%
 
-            # 3. Target Slot Capital (자금 최대 활용 모드)
-            max_positions = getattr(config, 'MAX_POSITIONS', 5)
-            base_slot_capital = total_equity / max_positions
+            # 3. Target Slot Capital with Volatility Parity & Half-Kelly conviction scaling
+            max_positions = getattr(config, 'MAX_POSITIONS', 3)
+            base_slot_capital = total_equity / max(1, max_positions)
             
-            # 사용자 요구사항: 구매 시 보유 자금 적극 활용 (최대 슬롯 자금 또는 주문 가능 현금 투입)
-            # 수량 계산: 슬롯 한도 금액($base_slot_capital)과 주문가능현금($buying_power) 중 최소값으로 풀매수
-            target_capital = min(base_slot_capital * 1.25, buying_power)  # 슬롯 자금 125%까지 유연하게 활용
+            # Blend Half-Kelly sizing cap with volatility parity scaling (low-vol steady trends get slight boost, extreme-vol gets damped)
+            kelly_mult = max(0.75, min(1.25, half_kelly / 0.15))
+            parity_mult = max(0.65, min(1.25, vol_scale))
+            target_capital = min(base_slot_capital * parity_mult * kelly_mult, base_slot_capital * 1.25, buying_power)
             
             qty = int(target_capital / entry_price)
-            if qty == 0 and entry_price <= buying_power:
+            if qty == 0 and entry_price <= buying_power and entry_price <= base_slot_capital * 1.5:
                 qty = 1  # 현금이 되면 최소 1주 매수
 
-            logger.info("📐 [KELLY_VOLATILITY_SIZER] {}: Qty {} shares (TargetCap: ${:.2f}, BuyingPower: ${:.2f})",
-                        symbol, qty, target_capital, buying_power)
+            logger.info("📐 [KELLY_VOLATILITY_SIZER] {}: Qty {} shares (VolScale: {:.2f}x, Kelly: {:.2f}x, TargetCap: ${:.2f}, BP: ${:.2f})",
+                        symbol, qty, parity_mult, kelly_mult, target_capital, buying_power)
             return qty
         except Exception as e:
             logger.debug("KellyVolatilitySizer error for {}: {}", symbol, e)

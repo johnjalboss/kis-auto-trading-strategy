@@ -89,13 +89,12 @@ def _proxy_download(tickers, *args, **kwargs):
     
     # All GICS Sector ETFs and Macro ETFs/Indices are bypassed to yfinance directly
     # to protect KIS API rate limits for target stock scans
-    BYPASS_TICKERS = [
-        "KRW=X", "TIP", "HYG", "TLT", "XLI", "XLF", 
+    BYPASS_TICKERS = {
+        "KRW=X", "TIP", "HYG", "TLT", "XLI", "XLF",
         "VIXY", "UUP", "LQD", "GLD", "SPY", "QQQ", "IWM", "USO", "BTC-USD", "CL=F",
         "CPER", "FXY", "EEM", "KBE", "^VIX", "^TNX", "^IRX", "^GSPC", "^DJI", "^IXIC",
-        "^SKEW", "IEI", "SHY", "IEF",
         "XLK", "XLV", "XLC", "XLY", "XLP", "XLE", "XLU", "XLRE", "XLB"
-    ]
+    }
     
     # Standardize cache key
     if isinstance(tickers, list):
@@ -106,11 +105,24 @@ def _proxy_download(tickers, *args, **kwargs):
     cache_key = f"{tickers_key}_{period}_{interval}_{auto_adjust}"
     now = time.time()
     
-    # Dynamic Interval-Aware TTL: High-frequency minute bars expire fast (40s) for live freshness!
+    # Check if exact ticker or any ticker in list is a macro/sector bypass ticker
+    if isinstance(tickers, str):
+        parsed_syms = [s.strip().upper() for s in tickers.replace(",", " ").split() if s.strip()]
+        is_bypass = any(s in BYPASS_TICKERS for s in parsed_syms)
+    elif isinstance(tickers, list):
+        is_bypass = any(str(t).strip().upper() in BYPASS_TICKERS for t in tickers)
+    else:
+        is_bypass = False
+
+    # Dynamic Interval-Aware TTL:
+    # - Minute bars expire fast (40s) for live freshness
+    # - Bypassed daily macro/sector ETFs cache for 900s to avoid burning yfinance quota
     if interval in ['1m', '2m', '5m']:
         effective_expiry = 40
     elif interval in ['15m', '30m', '60m', '1h']:
         effective_expiry = 120
+    elif is_bypass:
+        effective_expiry = 900
     else:
         effective_expiry = _cache_expiry  # 300s for daily/historical
     
@@ -120,10 +132,10 @@ def _proxy_download(tickers, *args, **kwargs):
         if now - timestamp < effective_expiry:
             return cached_df.copy()
             
-    # Get or create lock for this specific cache_key (RLock to prevent recursive deadlocks)
+    # Get or create lock for this specific cache_key
     with _locks_lock:
         if cache_key not in _download_locks:
-            _download_locks[cache_key] = threading.RLock()
+            _download_locks[cache_key] = threading.Lock()
         lock = _download_locks[cache_key]
         
     with lock:
@@ -134,15 +146,6 @@ def _proxy_download(tickers, *args, **kwargs):
             if now - timestamp < effective_expiry:
                 return cached_df.copy()
                 
-        # Check if we should bypass KIS for specific macro/FX tickers or indices
-        is_bypass = False
-        if isinstance(tickers, str):
-            if tickers.startswith('^') or '=' in tickers or '/' in tickers or any(bt in tickers.upper() for bt in BYPASS_TICKERS):
-                is_bypass = True
-        elif isinstance(tickers, list):
-            if any(t.startswith('^') or '=' in t or '/' in t or any(bt in t.upper() for bt in BYPASS_TICKERS) for t in tickers):
-                is_bypass = True
-
         # 2. Non-bypassed KIS path
         if not is_bypass and ((isinstance(tickers, str)) or (isinstance(tickers, list) and len(tickers) == 1)):
             symbol = tickers[0] if isinstance(tickers, list) else tickers
@@ -168,8 +171,8 @@ def _proxy_download(tickers, *args, **kwargs):
                 _cache[cache_key] = (df.copy(), now)
                 return df
 
-            # [FAIL-SAFE REDUNDANCY] 복수 티커 다운로드 실패 시 개별 분해 복구 (소규모 매크로 티커 <= 15개만 허용)
-            if (df is None or df.empty) and isinstance(tickers, list) and 1 < len(tickers) <= 15:
+            # [FAIL-SAFE REDUNDANCY] 복수 티커 다운로드 실패 시 개별 분해 복구 (쿼터 여유 있을 때 <= 12개만 허용)
+            if (df is None or df.empty) and isinstance(tickers, list) and 1 < len(tickers) <= 12 and _yf_call_count < (YF_CALL_LIMIT_PER_HOUR - 40):
                 logger.warning(f"⚠️ Multiple tickers download failed for {tickers}. Decomposing to individual fallbacks...")
                 sub_dfs = {}
                 for t in tickers:

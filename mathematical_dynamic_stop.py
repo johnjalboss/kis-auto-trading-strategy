@@ -46,11 +46,8 @@ class MathematicalDynamicStop:
                 "reason": "Invalid Prices"
             }
 
-        # 1. Determine the true peak price since entry
+        # 1. Determine the true peak price strictly SINCE ENTRY (never use historical pre-entry df['High'].max()!)
         peak_price = max(entry_price, current_price, high_since_entry)
-        if df is not None and not df.empty and 'High' in df.columns:
-            df_peak = float(df['High'].max())
-            peak_price = max(peak_price, df_peak)
 
         peak_pnl_pct = (peak_price - entry_price) / entry_price
         curr_pnl_pct = (current_price - entry_price) / entry_price
@@ -123,11 +120,17 @@ class MathematicalDynamicStop:
         # 6. Hard Maximum Stop-Loss Protection (Floor: -4.5% standard stop loss)
         hard_floor = entry_price * 0.955
 
-        # Optimal Stop is the mathematically tightest protective envelope
-        optimal_stop = max(chandelier_stop, convex_locked_stop, half_sold_floor, hard_floor)
+        # Do not ratchet trailing Chandelier/Convex stop tightly until position actually proves +2.2% upside
+        if peak_pnl_pct < 0.022 and not half_sold:
+            chandelier_stop = min(chandelier_stop, hard_floor)
 
-        # Stop can never exceed current market price
-        optimal_stop = min(optimal_stop, current_price * 0.999)
+        # Optimal Stop is the mathematically protective envelope (never pre-clamp to current_price * 0.999,
+        # which previously converted normal pullbacks into hair-trigger -0.1% stopouts!)
+        optimal_stop = max(chandelier_stop, convex_locked_stop, half_sold_floor, hard_floor)
+        if peak_pnl_pct >= 0.025 and convex_locked_stop > 0:
+            optimal_stop = max(optimal_stop, convex_locked_stop)
+        if optimal_stop >= current_price:
+            optimal_stop = max(hard_floor, convex_locked_stop if convex_locked_stop > 0 else hard_floor)
 
         locked_profit_pct = ((optimal_stop - entry_price) / entry_price) * 100.0
         dist_from_current_pct = ((current_price - optimal_stop) / current_price) * 100.0

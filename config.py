@@ -47,23 +47,22 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # Risk Management
 # ==============================================
 
-# Per-position strict stop loss (-6.0% wide stop floor to let high-momentum runners run)
-STOP_LOSS_PCT = 0.060
-
 # Consecutive loss limit — 대표님 요구사항 반영: 불필요한 3연속 손실 쿨다운 매매 차단 기능 비활성화 (False)
 ENABLE_CONSECUTIVE_LOSS_COOLDOWN = False
-CONSECUTIVE_LOSS_LIMIT = int(os.getenv("CONSECUTIVE_LOSS_LIMIT", "999"))
-COOLDOWN_MINUTES = int(os.getenv("COOLDOWN_MINUTES", "0"))
+CONSECUTIVE_LOSS_LIMIT = int(os.getenv("CONSECUTIVE_LOSS_LIMIT", "999").strip("'\""))
+COOLDOWN_MINUTES = int(os.getenv("COOLDOWN_MINUTES", "0").strip("'\""))
 
 # Position limits (공격형 고수익 모드: 3개 상위 주도주 각 33.3% 집중 투자)
-MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "0.333"))  # 33.3% max per position
+MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "0.333").strip("'\""))  # 33.3% max per position
 if MAX_POSITION_PCT >= 1.0:
     MAX_POSITION_PCT /= 100.0
-MAX_POSITIONS = int(os.getenv("MAX_POSITIONS", "3"))  # 3종목 집중 투자 원칙 (+2,048% CAGR 모델)
+MAX_POSITIONS = int(os.getenv("MAX_POSITIONS", "3").strip("'\""))  # 3종목 집중 투자 원칙 (+2,048% CAGR 모델)
 
 # Dynamic .env parameters
-MIN_ENTRY_SCORE = int(os.getenv("MIN_ENTRY_SCORE", "60"))
-DAILY_STOP_LOSS_PCT = float(os.getenv("DAILY_STOP_LOSS_PCT", "0.05"))
+MIN_ENTRY_SCORE = int(os.getenv("MIN_ENTRY_SCORE", "60").strip("'\""))
+MAX_RSI_ENTRY = float(os.getenv("MAX_RSI_ENTRY", "70.0").strip("'\""))
+RVOL_MIN = float(os.getenv("RVOL_MIN", "1.35").strip("'\""))
+DAILY_STOP_LOSS_PCT = float(os.getenv("DAILY_STOP_LOSS_PCT", "0.05").strip("'\""))
 if DAILY_STOP_LOSS_PCT >= 1.0:
     DAILY_STOP_LOSS_PCT /= 100.0
 
@@ -93,7 +92,7 @@ UPGRADE_LOSS_LIMIT_PCT = float(os.getenv("UPGRADE_LOSS_LIMIT_PCT", "-0.005"))
 # ==============================================
 # Continuous Real-Time Streaming Screener (Zero Resting Time)
 # ==============================================
-SCREENER_CACHE_MINUTES = int(os.getenv("SCREENER_CACHE_MINUTES", "5"))  # 5: Ultra-fast 5-min intraday full universe re-scan
+# Screener cache interval configured below under `# Screener` (SCREENER_CACHE_MINUTES)
 
 # ==============================================
 # Strategy & Profit Execution Parameters
@@ -254,7 +253,7 @@ MAX_TARGETS = int(os.getenv("MAX_TARGETS", "5"))
 
 # 스크리너 통과 후 strategy.check_entry()에서 요구하는 최소 신뢰도 점수 (0~100)
 # (PhaseConfig.min_entry_score는 장 시간대별 추가 조정됨)
-SCREENED_MIN_SCORE = int(os.getenv("SCREENED_MIN_SCORE", "60"))  # 스크리너 통과 종목은 60점 이상
+SCREENED_MIN_SCORE = int(os.getenv("SCREENED_MIN_SCORE", "60").strip("'\""))  # 스크리너 통과 종목은 60점 이상
 
 # Minimum price
 MIN_STOCK_PRICE = float(os.getenv("MIN_STOCK_PRICE", "5.0"))

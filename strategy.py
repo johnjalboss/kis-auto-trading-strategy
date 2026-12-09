@@ -366,12 +366,12 @@ class StrategyEngine:
             if data is None or len(data) < 30:
                 logger.warning("Insufficient data for {}: {} bars (need 30+)",
                               symbol, len(data) if data is not None else 0)
-                # [FIX] Track consecutive failures; fall back to cache after 5 failures
                 self._data_fail_count[symbol] = self._data_fail_count.get(symbol, 0) + 1
                 fail_cnt = self._data_fail_count[symbol]
-                if fail_cnt >= 5 and symbol in self._data_cache:
-                    logger.warning("[DATA_FALLBACK] {} consecutive data failures for {}. Using cached data to continue exit checks.",
-                                   fail_cnt, symbol)
+                # Held positions should immediately fall back to cached data instead of flying blind
+                if symbol in self._data_cache and (fail_cnt >= 5 or symbol in self._positions):
+                    logger.warning("[DATA_FALLBACK] {} data failures ({}x). Using cached data for safety.",
+                                   symbol, fail_cnt)
                     return self._data_cache[symbol]
                 return None
             if isinstance(data.columns, pd.MultiIndex):
@@ -627,12 +627,12 @@ class StrategyEngine:
         open_today = float(df_daily['Open'].iloc[-1])
         high_today = float(df_daily['High'].iloc[-1])
 
-        # 7a. Intraday Red Candle Guard (Universal across ALL market phases)
-        # Never buy a momentum/breakout stock that is red intraday (Price < Open)!
-        # A stock below today's open has net daily selling pressure (falling knife).
-        # Exception: Oversold bounce setups (Setup C) where RSI < 35 are handled by mean reversion.
-        if current_price < open_today and not is_inv:
-            return EntrySignal("HOLD", 0, f"INTRADAY_RED_CANDLE_GUARD: Price (${current_price:.2f}) < Today Open (${open_today:.2f}) — sellers dominating today", current_price)
+        # 7a. Intraday Red Candle Guard
+        # Block meaningful intraday sell-offs (<-0.8% vs Open AND below yesterday's close)
+        # while allowing healthy minor pullbacks (-0.1%..-0.5% off open) to get superior R:R fills!
+        prev_close = float(df_daily['Close'].iloc[-2]) if len(df_daily) >= 2 else open_today
+        if current_price < open_today * 0.992 and current_price < prev_close * 0.997 and not is_inv:
+            return EntrySignal("HOLD", 0, f"INTRADAY_RED_CANDLE_GUARD: Price (${current_price:.2f}) < Open*0.992 (${open_today:.2f}) & PrevClose (${prev_close:.2f})", current_price)
 
         # 7b. Intraday SPY Market Wind Guard (Do not buy when broader market is dumping)
         try:
@@ -823,10 +823,11 @@ class StrategyEngine:
                 logger.info("🚫 [OVEREXTENDED_CHASING_GUARD] {} rejected: Price +{:.1%} above 50MA (max +11.0%)", symbol, dist_sma50 * 100)
                 return EntrySignal("HOLD", 0, f"OVEREXTENDED_CHASING_GUARD: Price +{dist_sma50:.1%} above 50MA (max +11.0%)", current_price)
 
-            # Rule 6: RSI Exhaustion Guard
-            if indicators and indicators.rsi > 70.0:
-                logger.info("🚫 [OVEREXTENDED_CHASING_GUARD] {} rejected: RSI {:.1f} > 70.0 (Overbought)", symbol, indicators.rsi)
-                return EntrySignal("HOLD", 0, f"OVEREXTENDED_CHASING_GUARD: RSI {indicators.rsi:.1f} > 70.0 (Overbought)", current_price)
+            # Rule 6: RSI Exhaustion Guard (Aligned with config.MAX_RSI_ENTRY)
+            max_rsi_limit = min(72.0, float(getattr(config, 'MAX_RSI_ENTRY', 70.0)))
+            if indicators and indicators.rsi > max_rsi_limit:
+                logger.info("🚫 [OVEREXTENDED_CHASING_GUARD] {} rejected: RSI {:.1f} > {:.1f} (Overbought)", symbol, indicators.rsi, max_rsi_limit)
+                return EntrySignal("HOLD", 0, f"OVEREXTENDED_CHASING_GUARD: RSI {indicators.rsi:.1f} > {max_rsi_limit:.1f} (Overbought)", current_price)
 
             # Rule 7: 🏆 [MARKET LEADER RELATIVE STRENGTH GATE]
             # 지수(SPY/QQQ) 대비 심각하게 소외된 역배열/침체주(BEN, DX 등)의 매수를 100% 원천 차단
@@ -982,9 +983,13 @@ class StrategyEngine:
             from earnings_analyzer import get_earnings_analyzer
             _ea = get_earnings_analyzer()
             _earn = _ea.analyze(symbol)
-            _beat = (_earn.get('beat_surprise', 0) or _earn.get('eps_surprise_pct', 0)) if isinstance(_earn, dict) else 0
-            _days = _earn.get('days_since_earnings', 99) if isinstance(_earn, dict) else 99
-            if _beat >= 5 and 1 <= _days <= 30:
+            if isinstance(_earn, dict):
+                _beat = float(_earn.get('beat_surprise', 0) or _earn.get('eps_surprise_pct', 0) or 0)
+                _days = int(_earn.get('days_since_earnings', 99) or 99)
+            else:
+                _beat = float(getattr(_earn, 'last_eps_surprise', 0.0) or 0.0)
+                _days = int(getattr(_earn, 'days_since_earnings', 99) or 99)
+            if _beat >= 5.0 and 0 <= _days <= 30:
                 is_pead = True
                 pead_beat = _beat
         except Exception as err:
@@ -1194,9 +1199,9 @@ class StrategyEngine:
                 return EntrySignal("HOLD", 0, f"PRE_EARNINGS_BLACKOUT_GUARD: Earnings in {_days_to} days (avoid coin-flip)", current_price)
 
             # 2. PEAD Post-Earnings Momentum Tagging
-            _beat = getattr(_earn_result, 'last_eps_surprise', 0) if hasattr(_earn_result, 'last_eps_surprise') else ((_earn_result.get('beat_surprise', 0) or _earn_result.get('eps_surprise_pct', 0)) if isinstance(_earn_result, dict) else 0)
-            _days = getattr(_earn_result, 'beat_streak', 0) if hasattr(_earn_result, 'beat_streak') else (_earn_result.get('days_since_earnings', 99) if isinstance(_earn_result, dict) else 99)
-            if _beat > 5 and _days <= 30:
+            _beat = float(getattr(_earn_result, 'last_eps_surprise', 0.0) or 0.0) if not isinstance(_earn_result, dict) else float((_earn_result.get('beat_surprise', 0) or _earn_result.get('eps_surprise_pct', 0) or 0))
+            _days = int(getattr(_earn_result, 'days_since_earnings', 99) or 99) if not isinstance(_earn_result, dict) else int(_earn_result.get('days_since_earnings', 99) or 99)
+            if _beat > 5 and 0 <= _days <= 30:
                 setup_reason += f" | PEAD (+{_beat:.0f}%)"
         except Exception as err:
             logger.warning("⚠️ [strategy.py] Fallback triggered: {}", err)
@@ -1286,10 +1291,12 @@ class StrategyEngine:
         except Exception:
             pass
 
-        # 🛡️ Kalman Velocity Guard: Decelerating or falling momentum must NEVER be bought!
-        if k_vel < 0.0 and not is_inverse:
-            logger.info("🚫 [KALMAN_GUARD] {} rejected: Negative Kalman Velocity ({:.4f} < 0.0, price decelerating)", symbol, k_vel)
-            return EntrySignal("HOLD", 0, f"KALMAN_DECELERATION_GUARD: Velocity ({k_vel:.4f}) < 0", current_price)
+        # 🛡️ Kalman Velocity Guard:
+        # Strict >=0 velocity for breakout/chase setups; healthy pullbacks / VCP coils permit shallow deceleration (> -1.5%)
+        _kalman_floor = -0.015 if (is_pullback or is_mean_reversion or is_vcp_breakout) else 0.0
+        if k_vel < _kalman_floor and not is_inverse:
+            logger.info("🚫 [KALMAN_GUARD] {} rejected: Kalman Velocity ({:.4f} < {:.4f})", symbol, k_vel, _kalman_floor)
+            return EntrySignal("HOLD", 0, f"KALMAN_DECELERATION_GUARD: Velocity ({k_vel:.4f}) < {_kalman_floor:.4f}", current_price)
 
         rs_a = 0.0
         try:
@@ -1368,11 +1375,15 @@ class StrategyEngine:
         """
         try:
             from unified_quant_scoring_engine import get_quant_scoring_engine
+            macro_ctx = {
+                "regime": getattr(self, "_last_regime", "NEUTRAL") or "NEUTRAL",
+                "score": float(getattr(self, "_last_macro_score", macro_score) or 0.0),
+            }
             final_score, breakdown, raw_score, pillars = get_quant_scoring_engine().compute_composite_score(
                 symbol=symbol,
                 df=df,
                 indicators=ind,
-                macro_state=macro_score,
+                macro_state=macro_ctx,
                 strategy_context=self
             )
             return final_score, breakdown, float(raw_score)
@@ -1821,13 +1832,11 @@ class StrategyEngine:
         choppy_regimes = {"CHOPPY", "TRANSITION", "CHOPPY_VOLATILE", "RANGE_BOUND"}
         stop_mult = getattr(cfg, 'stop_loss_atr', 1.5)
         
-        # Scale stop multiplier based on regime
+        # Scale stop multiplier based on regime (do NOT tighten bull stops, which chops healthy swings)
         if current_regime in bear_regimes:
             stop_mult *= 0.90   # Tighter ATR stop in bear markets
         elif current_regime in choppy_regimes:
             stop_mult *= 1.25   # Wider ATR stop to absorb chop whipsaws
-        elif "BULL" in current_regime:
-            stop_mult *= 0.85   # Tighter ATR stop in clean bull trends
 
         # ATR-based stop
         if pos.atr_at_entry > 0:
@@ -1909,11 +1918,11 @@ class StrategyEngine:
         pnl_pct_high = (pos.high_since_entry - pos.entry_price) / pos.entry_price
 
         # [USER DIRECTIVE PROFIT PRESERVATION ENGINE]
-        # Active once peak reaches +1.6% (Tier 0.5 Breakeven) and +2.5% (Tier 1 +1.8% Floor -> Net +1.5%)!
-        if not pos.half_sold and pnl_pct_high < 0.016:
+        # Active once peak reaches +2.1% (Tier 0.5 Breakeven +0.5%) and +2.5% (Tier 1 +1.8% Floor -> Net +1.5%)!
+        if not pos.half_sold and pnl_pct_high < 0.021:
             return None
             
-        pnl_pct_high = (pos.high_since_entry - pos.entry_price) / pos.entry_price
+        safe_atr = atr if (atr and atr > 0) else (pos.atr_at_entry if pos.atr_at_entry > 0 else pos.entry_price * 0.02)
         
         # Exponential Chandelier Hook with Cluster-Specific Trailing ATR:
         try:
@@ -1935,7 +1944,7 @@ class StrategyEngine:
         elif pnl_pct_high > 0.035:
             dynamic_atr_mult = min(dynamic_atr_mult, 1.2)
             
-        trailing_stop = pos.high_since_entry - (atr * dynamic_atr_mult)
+        trailing_stop = pos.high_since_entry - (safe_atr * dynamic_atr_mult)
         
         # Wall Street SOTA Mathematical Multi-Factor Dynamic Trailing Stop Engine:
         try:
@@ -1972,7 +1981,7 @@ class StrategyEngine:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.025)  # Lock +2.5% floor (Net ~+2.2%)
         elif pnl_pct_high >= 0.025:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.018)  # Lock +1.8% floor (Guarantees Net +1.5% in pocket!)
-        elif pnl_pct_high >= 0.016:
+        elif pnl_pct_high >= 0.021:
             trailing_stop = max(trailing_stop, pos.entry_price * 1.005)  # Lock +0.5% Breakeven floor (Risk-Free!)
         
         # Absolute Hook: If we were 6% up, trailing stop CANNOT go below Entry + 1%.

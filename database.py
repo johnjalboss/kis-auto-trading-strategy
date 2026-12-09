@@ -223,9 +223,9 @@ class TradeDatabase:
             
             # Update positions with high and low tracking initialized
             conn.execute("""
-                INSERT OR REPLACE INTO positions (symbol, quantity, avg_price, entry_time, updated_at, high_since_entry, low_since_entry)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (symbol, quantity, price, datetime.now(), datetime.now(), price, price))
+                INSERT OR REPLACE INTO positions (symbol, quantity, avg_price, entry_price, entry_time, updated_at, high_since_entry, low_since_entry)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (symbol, quantity, price, price, datetime.now(), datetime.now(), price, price))
             
         logger.debug("Recorded entry: {} x {} @ ${:.2f} (Spread: {:.3f}%, Score: {})", symbol, quantity, price, spread_at_entry * 100, quant_score)
         return trade_id
@@ -241,14 +241,20 @@ class TradeDatabase:
                 now_dt = datetime.now()
                 if row and row[0] is not None:
                     conn.execute("""
-                        UPDATE positions SET quantity = ?, avg_price = ?, updated_at = ?
+                        UPDATE positions SET quantity = ?, avg_price = ?, entry_price = ?, updated_at = ?
                         WHERE symbol = ?
-                    """, (quantity, avg_price, now_dt, symbol))
+                    """, (quantity, avg_price, avg_price, now_dt, symbol))
                 else:
+                    # Recover original entry_time from latest recorded BUY if position row was missing
+                    hist_row = conn.execute(
+                        "SELECT COALESCE(entry_time, created_at) FROM trades WHERE symbol = ? AND side = 'BUY' ORDER BY id DESC LIMIT 1",
+                        (symbol,)
+                    ).fetchone()
+                    orig_entry_dt = hist_row[0] if (hist_row and hist_row[0]) else now_dt
                     conn.execute("""
-                        INSERT OR REPLACE INTO positions (symbol, quantity, avg_price, entry_time, updated_at, high_since_entry, low_since_entry)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (symbol, quantity, avg_price, now_dt, now_dt, avg_price, avg_price))
+                        INSERT OR REPLACE INTO positions (symbol, quantity, avg_price, entry_price, entry_time, updated_at, high_since_entry, low_since_entry)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (symbol, quantity, avg_price, avg_price, orig_entry_dt, now_dt, avg_price, avg_price))
                 logger.debug("Updated position via sync: {} x {} @ ${:.2f}", symbol, quantity, avg_price)
                 
     def update_position_tracking(self, symbol: str, high_since_entry: float, stop_price: float, low_since_entry: float = None):

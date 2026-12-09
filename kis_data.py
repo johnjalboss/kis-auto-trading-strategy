@@ -51,25 +51,88 @@ US_EXCHANGES = {
 # Persistent cache of symbols that failed all KIS exchanges (e.g. unlisted OTCs)
 # These will skip API calls immediately to prevent 5-minute timeout lags
 _BLACKLIST_PATH = Path("kis_symbol_blacklist.json")
-_KIS_UNSUPPORTED: set = set()
+_KIS_UNSUPPORTED: Dict[str, float] = {}  # symbol -> unix expiry timestamp
+_BLACKLIST_TTL_SECONDS = 72 * 3600       # Auto-expire after 72h so transient glitches heal
+_NEVER_BLACKLIST_PREFIXES = ()
+_PROTECTED_CORE_SYMBOLS = {
+    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "GOOG", "META", "TSLA", "AVGO",
+    "LLY", "JPM", "V", "MA", "UNH", "XOM", "WMT", "COST", "HD", "PG", "JNJ",
+    "ORCL", "CRM", "AMD", "NFLX", "ADBE", "CSCO", "TMO", "ABT", "MRK", "ABBV",
+    "PEP", "KO", "ACN", "MCD", "DIS", "PLTR", "CRWD", "PANW", "ANET", "AER",
+    "SPY", "QQQ", "IWM", "DIA", "TLT", "GLD", "SMH", "SOXL", "TQQQ", "SQQQ",
+}
+
+# In-memory resolved exchange cache & OHLCV bar cache (cuts redundant NAS/NYS/AMS probing by ~60%)
+_RESOLVED_EXCHANGE_CACHE: Dict[str, str] = {}
+_DAILY_OHLCV_CACHE: Dict[tuple, tuple] = {}  # (symbol, adjusted) -> (df, timestamp, max_days_fetched)
+_DAILY_CACHE_LOCK = threading.RLock()
+_OHLCV_CACHE_TTL = 240  # 4 minutes fresh in-memory cache
+
 
 def _load_blacklist():
     global _KIS_UNSUPPORTED
     if _BLACKLIST_PATH.exists():
         try:
             data = json.loads(_BLACKLIST_PATH.read_text(encoding="utf-8"))
-            _KIS_UNSUPPORTED = set(s.upper() for s in data.get("symbols", []))
+            now = time.time()
+            # Migrate/discard legacy permanent list["symbols"] if no timed map exists,
+            # because transient screener rate-limits previously poisoned 1,500+ valid stocks (AAPL, AER, etc.)
+            timed = data.get("timed_symbols", {})
+            if isinstance(timed, dict):
+                _KIS_UNSUPPORTED = {
+                    s.upper(): float(exp)
+                    for s, exp in timed.items()
+                    if isinstance(exp, (int, float)) and float(exp) > now
+                    and s.upper() not in _PROTECTED_CORE_SYMBOLS
+                }
+            else:
+                _KIS_UNSUPPORTED = {}
         except Exception:
-            pass
+            _KIS_UNSUPPORTED = {}
 
-def _save_blacklist_symbol(sym: str):
+
+def _save_blacklist_symbol(sym: str, force: bool = False):
     global _KIS_UNSUPPORTED
-    _KIS_UNSUPPORTED.add(sym.upper())
+    sym_u = sym.upper().strip()
+    if not sym_u or (not force and sym_u in _PROTECTED_CORE_SYMBOLS):
+        return
+    # Do not blacklist symbols currently held in local positions DB
     try:
-        data = {"symbols": sorted(list(_KIS_UNSUPPORTED))}
+        import sqlite3
+        db_p = Path(__file__).resolve().parent / "trades.db"
+        if db_p.exists():
+            conn = sqlite3.connect(str(db_p), timeout=2.0)
+            row = conn.execute("SELECT 1 FROM positions WHERE symbol = ? AND quantity > 0", (sym_u,)).fetchone()
+            conn.close()
+            if row:
+                return
+    except Exception:
+        pass
+
+    _KIS_UNSUPPORTED[sym_u] = time.time() + _BLACKLIST_TTL_SECONDS
+    try:
+        now = time.time()
+        active = {s: exp for s, exp in _KIS_UNSUPPORTED.items() if exp > now}
+        data = {
+            "symbols": sorted(list(active.keys())),
+            "timed_symbols": active,
+        }
         _BLACKLIST_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def is_symbol_blacklisted(sym: str) -> bool:
+    sym_u = sym.upper().strip()
+    if sym_u in _PROTECTED_CORE_SYMBOLS:
+        return False
+    exp = _KIS_UNSUPPORTED.get(sym_u)
+    if exp is None:
+        return False
+    if time.time() >= exp:
+        _KIS_UNSUPPORTED.pop(sym_u, None)
+        return False
+    return True
 
 _load_blacklist()
 
@@ -102,8 +165,11 @@ def _detect_exchange(symbol: str) -> str:
 
 def _guess_exchange_for_symbol(symbol: str) -> str:
     """Try to determine the exchange for a US stock symbol.
-    Uses cached results and falls back to attempting API calls."""
-    
+    Uses dynamically resolved exchange cache first, then known ETFs/NYSE listings."""
+    sym_u = symbol.upper().strip()
+    if sym_u in _RESOLVED_EXCHANGE_CACHE:
+        return _RESOLVED_EXCHANGE_CACHE[sym_u]
+
     # Known ETFs/stocks on specific exchanges
     NYSE_KNOWN = {
         'SPY', 'QQQ', 'DIA', 'IWM', 'XLF', 'XLE', 'XLK', 'XLV', 'XLI',
@@ -113,12 +179,13 @@ def _guess_exchange_for_symbol(symbol: str) -> str:
         'WMT', 'KO', 'PEP', 'PG', 'JNJ', 'UNH', 'CVX', 'XOM', 'CRM',
         'BABA', 'IBM', 'T', 'VZ', 'PFE', 'MRK', 'ABT', 'TMO', 'DHR',
         'PM', 'NEE', 'UBER', 'PLTR', 'XYZ', 'SNAP', 'DKNG', 'NIO',
+        'AER', 'LLY', 'ABBV', 'APD', 'FTV', 'HAE', 'DPZ', 'BRK-B',
     }
     AMEX_KNOWN = {'AMC', 'SNDL', 'CLOV', 'WKHS', 'PHUN'}
-    
-    if symbol.upper() in NYSE_KNOWN:
+
+    if sym_u in NYSE_KNOWN:
         return "NYS"
-    if symbol.upper() in AMEX_KNOWN:
+    if sym_u in AMEX_KNOWN:
         return "AMS"
     return "NAS"
 
@@ -246,6 +313,7 @@ def get_current_price(symbol: str, exchange: str = None) -> Optional[Dict]:
                 effective_price = float(t_xprc or 0) if float(t_xprc or 0) > 0 else (float(last_price or 0) if float(last_price or 0) > 0 else float(base_price or 0))
                 
                 if effective_price > 0:
+                    _RESOLVED_EXCHANGE_CACHE[symbol.upper()] = excd
                     return {
                         "symbol": symbol,
                         "exchange": excd,
@@ -337,101 +405,144 @@ def _cleanse_ohlcv_data(df: pd.DataFrame) -> pd.DataFrame:
 
 def get_daily_ohlcv(symbol: str, exchange: str = None, 
                      days: int = 100, period_type: str = "0",
-                     adjusted: bool = True) -> Optional[pd.DataFrame]:
-    """해외주식 기간별시세 조회 (TR: HHDFS76240000)
+                     adjusted: bool = True, period_days: int = None) -> Optional[pd.DataFrame]:
+    """해외주식 기간별시세 조회 (TR: HHDFS76240000) — 자동 캐시 및 BYMD 페이지네이션 지원
     
     Args:
         symbol: 종목코드 (예: AAPL)
         exchange: 거래소코드 (NAS/NYS/AMS)
-        days: 조회할 일수 (최대 100건/호출)
+        days: 조회할 거래일 수 (100일 초과 시 BYMD 역추적 페이지네이션으로 최대 300일 확보)
         period_type: "0"=일, "1"=주, "2"=월
         adjusted: 수정주가 반영 여부
+        period_days: 호환용 별칭 (days 덮어쓰기)
     
     Returns:
         pd.DataFrame with columns: Open, High, Low, Close, Volume
         Index: DatetimeIndex
         None on error
     """
+    if period_days is not None and period_days > 0:
+        days = int(period_days)
+    sym_u = symbol.upper().strip()
+
+    # 0. Fast path: Thread-safe in-memory daily OHLCV cache
+    cache_key = (sym_u, period_type, bool(adjusted))
+    now_ts = time.time()
+    with _DAILY_CACHE_LOCK:
+        cached_entry = _DAILY_OHLCV_CACHE.get(cache_key)
+        if cached_entry is not None:
+            c_df, c_ts, c_max_days = cached_entry
+            if (now_ts - c_ts) < _OHLCV_CACHE_TTL and (c_max_days >= days or len(c_df) >= days):
+                return c_df.tail(days).copy() if len(c_df) > days else c_df.copy()
+
     if exchange is None:
-        exchange = _guess_exchange_for_symbol(symbol)
+        exchange = _guess_exchange_for_symbol(sym_u)
     
-    # Skip known-unsupported symbols immediately (session-level cache)
-    if symbol.upper() in _KIS_UNSUPPORTED:
-        pass  # Fall through to yfinance
-    else:
+    had_transient_error = False
+    if not is_symbol_blacklisted(sym_u):
         auth = get_auth()
         
-        # Try primary exchange, fallback
         exchanges_to_try = [exchange]
         for ex in ["NAS", "NYS", "AMS"]:
             if ex not in exchanges_to_try:
                 exchanges_to_try.append(ex)
         
-        for excd in exchanges_to_try:
-            _rate_limit()
-            
-            headers = auth.get_headers(tr_id="HHDFS76240000")
-            params = {
-                "EXCD": excd,
-                "SYMB": symbol.upper(),
-                "GUBN": period_type,
-                "BYMD": "",  # 공란 = 오늘 기준
-                "MODP": "1" if adjusted else "0",
-            }
-            
-            try:
-                resp = requests.get(
-                    f"{config.BASE_URL}/uapi/overseas-price/v1/quotations/dailyprice",
-                    headers=headers,
-                    params=params,
-                    timeout=10,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                
-                if data.get("rt_cd") == "0" and data.get("output2"):
-                    records = data["output2"]
-                    
-                    if not records:
-                        continue
-                    
-                    rows = []
-                    for r in records:
-                        xymd = r.get("xymd", "")
-                        if not xymd or xymd == "0":
-                            continue
-                        try:
-                            rows.append({
-                                "Date": pd.Timestamp(xymd),
-                                "Open": float(r.get("open", 0)),
-                                "High": float(r.get("high", 0)),
-                                "Low": float(r.get("low", 0)),
-                                "Close": float(r.get("clos", 0)),
-                                "Volume": int(r.get("tvol", 0)),
-                            })
-                        except (ValueError, TypeError):
-                            continue
-                    
-                    if not rows:
-                        continue
-                    
-                    df = pd.DataFrame(rows)
-                    df.set_index("Date", inplace=True)
-                    df.sort_index(inplace=True)
-                    
-                    # 필요한 일수만큼 자르기
-                    if len(df) > days:
-                        df = df.tail(days)
-                    
-                    if len(df) >= 2:
-                        return df
-                        
-            except Exception as e:
-                logger.debug("OHLCV fetch error for {}@{}: {}", symbol, excd, e)
-                continue
+        max_pages = 1 if days <= 100 else min(3, (days + 99) // 100)
         
-        # All KIS exchanges failed — cache and persist this symbol to skip next time
-        _save_blacklist_symbol(symbol.upper())
+        for excd in exchanges_to_try:
+            all_rows = []
+            seen_dates = set()
+            bymd = ""
+            exchange_ok = False
+            
+            for page in range(max_pages):
+                _rate_limit()
+                headers = auth.get_headers(tr_id="HHDFS76240000")
+                params = {
+                    "EXCD": excd,
+                    "SYMB": sym_u,
+                    "GUBN": period_type,
+                    "BYMD": bymd,
+                    "MODP": "1" if adjusted else "0",
+                }
+                
+                try:
+                    resp = requests.get(
+                        f"{config.BASE_URL}/uapi/overseas-price/v1/quotations/dailyprice",
+                        headers=headers,
+                        params=params,
+                        timeout=10,
+                    )
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        had_transient_error = True
+                        time.sleep(0.35)
+                        break
+                    resp.raise_for_status()
+                    data = resp.json()
+                    msg_cd = str(data.get("msg_cd", ""))
+                    if msg_cd == "EGW00201":  # KIS rate limit exceeded
+                        had_transient_error = True
+                        time.sleep(0.35)
+                        break
+                    
+                    if data.get("rt_cd") == "0" and data.get("output2"):
+                        records = data["output2"]
+                        if not records:
+                            break
+                        exchange_ok = True
+                        oldest_xymd = None
+                        added_in_page = 0
+                        for r in records:
+                            xymd = r.get("xymd", "")
+                            if not xymd or xymd == "0":
+                                continue
+                            if oldest_xymd is None or xymd < oldest_xymd:
+                                oldest_xymd = xymd
+                            if xymd in seen_dates:
+                                continue
+                            try:
+                                all_rows.append({
+                                    "Date": pd.Timestamp(xymd),
+                                    "Open": float(r.get("open", 0)),
+                                    "High": float(r.get("high", 0)),
+                                    "Low": float(r.get("low", 0)),
+                                    "Close": float(r.get("clos", 0)),
+                                    "Volume": int(r.get("tvol", 0)),
+                                })
+                                seen_dates.add(xymd)
+                                added_in_page += 1
+                            except (ValueError, TypeError):
+                                continue
+                        
+                        if len(all_rows) >= days or added_in_page < 80 or not oldest_xymd:
+                            break
+                        try:
+                            prev_dt = datetime.strptime(oldest_xymd, "%Y%m%d") - timedelta(days=1)
+                            bymd = prev_dt.strftime("%Y%m%d")
+                        except Exception:
+                            break
+                    else:
+                        break
+                except Exception as e:
+                    had_transient_error = True
+                    logger.debug("OHLCV fetch error for {}@{}: {}", sym_u, excd, e)
+                    break
+
+            if exchange_ok and all_rows:
+                df = pd.DataFrame(all_rows)
+                df.set_index("Date", inplace=True)
+                df.sort_index(inplace=True)
+                df = df[~df.index.duplicated(keep='last')]
+                df = _cleanse_ohlcv_data(df)
+                if len(df) >= 2:
+                    _RESOLVED_EXCHANGE_CACHE[sym_u] = excd
+                    with _DAILY_CACHE_LOCK:
+                        _DAILY_OHLCV_CACHE[cache_key] = (df.copy(), time.time(), max(days, len(df)))
+                    return df.tail(days).copy() if len(df) > days else df
+
+        # Only blacklist when ALL exchanges cleanly responded with no transient HTTP/rate-limit errors
+        if not had_transient_error:
+            _save_blacklist_symbol(sym_u)
     
     import os
     macro_whitelist = {"^VIX", "^GSPC", "^DJI", "^IXIC", "^TNX", "^IRX", "BTC-USD", "CL=F", "UUP", "GLD", "TLT", "SPY", "QQQ", "DIA", "IWM", "BRK-B", "BRKB"}
@@ -1140,8 +1251,7 @@ def download(tickers: Union[str, List[str]],
             if symbol.startswith("^"):
                 try:
                     import yfinance as _orig_yf
-                    _download_func = getattr(_orig_yf, "_original_yf_download", _orig_yf.download)
-                    df_idx = _download_func(symbol, period=period, interval=interval, progress=False)
+                    df_idx = _orig_yf.download(symbol, period=period, interval=interval, progress=False)
                     if df_idx is not None and not df_idx.empty:
                         all_data[symbol] = df_idx
                 except Exception:
@@ -1192,11 +1302,12 @@ def _period_to_days(period: str, start: str = None, end: str = None) -> int:
         "5d": 10,
         "1wk": 10,
         "1mo": 30,
-        "3mo": 100,   # KIS max per call  
-        "6mo": 100,
-        "1y": 100,
-        "2y": 100,
-        "5y": 100,
+        "3mo": 100,
+        "6mo": 135,
+        "9mo": 200,
+        "1y": 260,
+        "2y": 300,
+        "5y": 300,
     }
     return period_map.get(period, 100)
 

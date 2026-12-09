@@ -240,16 +240,19 @@ class SmartOrderExecutor:
                 logger.error("[OBI_FILTER] Failed to calculate OBI: {}", e)
 
         if order.side == "BUY":
-            # If sell pressure is high (negative OBI), reduce buy limit price aggression to save slippage
-            if obi < -0.3:
-                # Limit offset scaled down proportionally by OBI, clamped to a safe minimum of 0.1%
-                adjusted_offset = max(0.001, plan.limit_offset_pct * (1.0 + obi))
+            # If sell pressure is high (negative OBI), use tighter limit offset to save slippage
+            if obi < -0.2:
+                adjusted_offset = max(0.0005, plan.limit_offset_pct * (1.0 + obi * 0.8))
                 limit = price * (1 + adjusted_offset)
-                logger.info("[OBI_FILTER] High selling pressure detected. Reduced BUY limit offset from {:.3%} to {:.3%}", 
-                            plan.limit_offset_pct, adjusted_offset)
-            else:
-                # [SLIPPAGE SHIELD] Clamp standard limit offset to max +0.25% to prevent overpaying on wide spreads
+                logger.info("[OBI_FILTER] Selling pressure detected (OBI={:+.2f}). Tightened BUY limit offset to {:.3%}", 
+                            obi, adjusted_offset)
+            elif obi > 0.2:
+                # Strong buying sweep — allow +0.25% to avoid missing breakout fill
                 safe_offset = min(0.0025, plan.limit_offset_pct)
+                limit = price * (1 + safe_offset)
+            else:
+                # Standard liquid fill — cap initial slippage buffer at +0.15%
+                safe_offset = min(0.0015, plan.limit_offset_pct)
                 limit = price * (1 + safe_offset)
         else:
             if obi > 0.3:
@@ -314,9 +317,9 @@ class SmartOrderExecutor:
                                     order.status = OrderStatus.CANCELLED
                                     order.reason = "Price ran away >1.5%, aborted chase to protect capital"
                                 else:
-                                    # Resubmit at maximum +0.8% pegged limit price
-                                    chase_price = round(live_curr_p * 1.008, 2)
-                                    logger.info("🎯 Smart Pegged Chase BUY for {} at +0.8% limit: ${:.2f}", order.symbol, chase_price)
+                                    # Resubmit at maximum +0.4% pegged limit price to curb chasing slippage
+                                    chase_price = round(live_curr_p * 1.004, 2)
+                                    logger.info("🎯 Smart Pegged Chase BUY for {} at +0.4% limit: ${:.2f}", order.symbol, chase_price)
                                     chase_result = self.trader.buy(order.symbol, order.total_quantity, limit_price=chase_price, ensure_fill=False)
                                     chase_order_id = getattr(chase_result, 'order_id', None) or getattr(chase_result, 'odno', None)
                                     
@@ -325,8 +328,8 @@ class SmartOrderExecutor:
                                         if is_chase_filled:
                                             order.status = OrderStatus.FILLED
                                             order.filled_quantity = order.total_quantity
-                                            order.avg_fill_price = chase_price
-                                            logger.success("✅ Smart Pegged Chase BUY filled for {} at ${:.2f}", order.symbol, chase_price)
+                                            order.avg_fill_price = self.trader.get_order_fill_price(chase_order_id, order.symbol, chase_price) or chase_price
+                                            logger.success("✅ Smart Pegged Chase BUY filled for {} at ${:.2f}", order.symbol, order.avg_fill_price)
                                         else:
                                             logger.warning("Smart Pegged Chase BUY order {} unfilled. Cancelling safely.", chase_order_id)
                                             self.trader.cancel_order(chase_order_id, order.symbol, order.total_quantity, exchange_to_use, "BUY")

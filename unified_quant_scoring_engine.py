@@ -99,10 +99,21 @@ class UnifiedQuantScoringEngine:
         pillar_details = {}
 
         # Resolve Bayesian Dynamic Weights for current regime
-        regime_val = getattr(macro_state, "regime", None) if macro_state else None
-        if not regime_val and isinstance(macro_state, dict):
+        regime_val = None
+        if isinstance(macro_state, str):
+            regime_val = macro_state
+        elif isinstance(macro_state, dict):
             regime_val = macro_state.get("regime")
-        b_weights = self._get_bayesian_dynamic_weights(regime_val)
+        elif macro_state is not None:
+            regime_val = getattr(macro_state, "regime", None)
+        if not regime_val and strategy_context is not None:
+            regime_val = getattr(strategy_context, "_last_regime", None)
+        if hasattr(regime_val, "value"):
+            regime_val = regime_val.value
+        regime_resolved = regime_val or "CHOPPY"
+        b_weights = self._get_bayesian_dynamic_weights(regime_resolved)
+        pillar_details["regime"] = regime_resolved
+        pillar_details["weights"] = dict(b_weights)
 
         # -------------------------------------------------------------
         # PILLAR 1: Trend & Dynamic Price Momentum (Weight: 35.0%)

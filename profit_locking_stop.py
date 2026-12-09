@@ -73,8 +73,8 @@ class ProfitLockingStop:
             if stop_price < locked_floor:
                 stop_price = locked_floor
                 protection_type = "Tier 1 Net Profit Lock (+1.8% Floor -> Net +1.5% Guaranteed)"
-        elif peak_pnl >= 1.6 or pnl_pct >= 1.5:
-            locked_floor = entry_price * 1.005  # Minimum +0.5% Breakeven floor -> Guarantees 0% loss!
+        elif peak_pnl >= 2.1 or pnl_pct >= 2.0:
+            locked_floor = entry_price * 1.005  # Minimum +0.5% Breakeven floor once position reaches +2.1% peak (lets 1.6-2.0% moves breathe)
             if stop_price < locked_floor:
                 stop_price = locked_floor
                 protection_type = "Tier 0.5 Breakeven Lock (+0.5% Floor -> Risk-Free Trade)"

@@ -653,6 +653,10 @@ class BotOrchestrator:
             logger.debug("OpEx sentinel in Phase 2 skipped: {}", _op_orch_err)
 
         self.state.last_macro_refresh = datetime.now()
+        try:
+            self.strategy._last_macro_score = max(-100.0, min(100.0, 25.0 - float(penalty)))
+        except Exception:
+            self.strategy._last_macro_score = 0.0
 
         # AI Autonomous Auto-Tuning Engine: Periodically recalibrate weights, stops, and thresholds from live/shadow trades
         try:
@@ -1193,9 +1197,10 @@ class BotOrchestrator:
                     except Exception as _cc_err:
                         logger.debug("CorrelationClusterCap check skipped for {}: {}", symbol, _cc_err)
                     
-                    # Check standard strategy entry rules (VIX, CHOPPY block, BEAR block, Earnings, Econ, Insider guards)
+                    # Check standard strategy entry rules (true macro regime score, VIX, BEAR block, Earnings, etc.)
                     is_screened = symbol in getattr(self.state, 'screened_symbols', [])
-                    entry_allowed = self.strategy.check_entry(symbol, macro_score=signal.composite_score, is_screened=is_screened)
+                    true_macro_score = float(getattr(self.strategy, '_last_macro_score', 0.0) or 0.0)
+                    entry_allowed = self.strategy.check_entry(symbol, macro_score=true_macro_score, is_screened=is_screened)
                     if entry_allowed.action == "HOLD":
                         logger.info("STRATEGY_GUARD: Entry blocked for {}: {}", symbol, entry_allowed.reason)
                         try:
@@ -1317,6 +1322,7 @@ class BotOrchestrator:
                         # :   $15  ( ~2%)
                         #          =   ATR
                         # ============================================================
+                        _target_capital = total_equity / max(1, config.MAX_POSITIONS)
                         try:
                             import kis_data as _kd_size
                             _df_atr = _kd_size.get_daily_ohlcv(symbol, days=20)
@@ -1331,45 +1337,34 @@ class BotOrchestrator:
                                 ], axis=1).max(axis=1)
                                 _atr = float(_tr.rolling(14).mean().iloc[-1])
                                 
-                                # [BUG FIX v1.0.6] Risk amount = 2% of total equity
-                                # Previous: min(25, ...) hard-capped at $25 regardless of portfolio size.
-                                # This caused tiny position sizes even for $10K+ portfolios.
-                                # Fix: minimum $15 floor (fee protection), no upper cap (scales with equity).
-                                # Example: $10K => $200 risk | $50K => $1000 risk | $100K => $2000 risk
                                 _risk_amount = max(15, total_equity * 0.02)
-                                
-                                # Cut risk in half during bear markets to protect capital
-                                if self.state.current_regime in {"BEAR_NORMAL", "BEAR_TRENDING", "BEAR_VOLATILE"}:
+                                if self.state.current_regime in {"BEAR_NORMAL", "BEAR_TRENDING", "BEAR_VOLATILE", "BEAR_PANIC"}:
                                     _risk_amount *= 0.5
                                     logger.debug("BEAR_SIZING: Risk amount halved to ${:.1f} for {}", _risk_amount, symbol)
                                 
-                                #   = 1.5 ATR
                                 _stop_dist = max(_atr * 1.5, signal.entry_price * 0.015)
-                                #  =   
                                 _atr_qty = int(_risk_amount / _stop_dist) if _stop_dist > 0 else 1
                                 
                                 # [v11.0 QUANT] Kelly Criterion & ATR Volatility Parity Position Sizing
                                 try:
                                     from kelly_volatility_sizer import KellyVolatilitySizer
-                                    raw_qty = KellyVolatilitySizer().calculate_qty(
+                                    _kelly_qty = KellyVolatilitySizer().calculate_qty(
                                         symbol=symbol,
                                         entry_price=signal.entry_price,
                                         total_equity=total_equity,
                                         buying_power=bp,
                                         atr=_atr,
-                                        win_rate=0.65,
-                                        win_loss_ratio=1.5
+                                        win_rate=0.55,
+                                        win_loss_ratio=1.8
                                     )
+                                    raw_qty = min(_kelly_qty, max(_atr_qty, _kelly_qty))
                                 except Exception as _kelly_e:
                                     logger.debug("KellyVolatilitySizer failed for {}: {}", symbol, _kelly_e)
-                                    _target_capital = total_equity / config.MAX_POSITIONS
                                     raw_qty = int(_target_capital / signal.entry_price) if signal.entry_price > 0 else 0
                             else:
-                                _target_capital = total_equity / config.MAX_POSITIONS
                                 raw_qty = int(_target_capital / signal.entry_price) if signal.entry_price > 0 else 0
                         except Exception as _atr_e:
                             logger.debug("ATR sizing failed: {}", _atr_e)
-                            _target_capital = total_equity / config.MAX_POSITIONS
                             raw_qty = int(_target_capital / signal.entry_price) if signal.entry_price > 0 else 0
                         
                         # Small Account Safety Filter: Skip stocks that are too expensive relative to portfolio size
@@ -1413,19 +1408,18 @@ class BotOrchestrator:
             try:
                 positions = self.strategy.get_all_positions()
                 if positions:
-                    # Check PortfolioRebalancer upgrade swapping
+                    # Seed with PortfolioRebalancer recommendation instead of overwriting it
+                    worst_sym = None
+                    worst_score = float('inf')
                     try:
                         from portfolio_rebalancer import PortfolioRebalancer
                         rebal_res = PortfolioRebalancer(self).evaluate_upgrade_swapping(best_buy_signal, positions, self.trader)
-                        if rebal_res.get('should_swap', False):
+                        if rebal_res.get('should_swap', False) and rebal_res.get('weak_symbol') in positions:
                             worst_sym = rebal_res['weak_symbol']
-                            logger.info("  -> PortfolioRebalancer Swapper Triggered: {}", rebal_res['reason'])
+                            worst_score = 60.0
+                            logger.info("  -> PortfolioRebalancer Swapper Seeded: {}", rebal_res['reason'])
                     except Exception as _pr_e:
                         logger.debug("PortfolioRebalancer check error: {}", _pr_e)
-
-                    # Find weakest position that qualifies for upgrade
-                    worst_sym = None
-                    worst_score = float('inf')
                     
                     for sym, pos in positions.items():
                         # Check minimum hold time
@@ -1572,11 +1566,12 @@ class BotOrchestrator:
             except Exception as e:
                 logger.debug("Upgrade logic error: {}", e)
                     
-        # Rolling Candidate Discovery: If no trade executed across consecutive cycles, force fresh universe scan
+        # Rolling Candidate Discovery: throttle forced scans (>= 8 idle cycles and >= 5m elapsed)
         if not trade_executed:
             self._no_trade_cycle_count = getattr(self, '_no_trade_cycle_count', 0) + 1
-            if self._no_trade_cycle_count >= 2:
-                logger.info("🔄 [ACTIVE_ROLLING_DISCOVERY] 2 consecutive cycles with no valid entry. Forcing immediate fresh universe scan across 2,864 universe.")
+            since_last_scan = (datetime.now() - self.state.last_screen_refresh).total_seconds() if self.state.last_screen_refresh else 9999
+            if self._no_trade_cycle_count >= 8 and since_last_scan >= 300:
+                logger.info("🔄 [ACTIVE_ROLLING_DISCOVERY] {} cycles with no valid entry ({:.0f}s since scan). Scheduling fresh universe scan.", self._no_trade_cycle_count, since_last_scan)
                 self.state.last_screen_refresh = None
                 self._no_trade_cycle_count = 0
 
@@ -1786,7 +1781,7 @@ class BotOrchestrator:
             try:
                 from vpin_microstructure import VPINMicrostructureFilter
                 from kis_data import get_daily_ohlcv
-                df_vpin = get_daily_ohlcv(symbol, period_days=40)
+                df_vpin = get_daily_ohlcv(symbol, days=40)
                 if df_vpin is not None and not df_vpin.empty:
                     is_toxic, vpin_val = VPINMicrostructureFilter().is_order_flow_toxic(df_vpin, symbol)
                     if is_toxic:
@@ -2206,11 +2201,9 @@ class BotOrchestrator:
                             logger.info("[QUANT_RISK] Realized trade recorded in RiskManager: PnL=${:+.2f}", _realized_pnl)
                         except Exception as rm_err:
                             logger.error("[QUANT_RISK] Failed to record trade in RiskManager: {}", rm_err)
-                        # ============================================================
-                        #      strategy._consecutive_losses_today 
-                        # ============================================================
+                        # Track realized consecutive losses accurately from actual fill_price & fill_qty
                         try:
-                            _realized_pnl = (price - entry_price) * qty
+                            _realized_pnl = (fill_price - entry_price) * fill_qty
                             if _realized_pnl < 0:
                                 _cur = getattr(self.strategy, '_consecutive_losses_today', 0)
                                 self.strategy._consecutive_losses_today = _cur + 1
@@ -2220,14 +2213,14 @@ class BotOrchestrator:
                                 self.strategy._consecutive_losses_today = 0  # Reset
                         except Exception as pnl_err:
                             logger.debug("Failed to update consecutive losses: {}", pnl_err)
+
+                        # Add filled SELL symbols to same-day cooldown blacklist (prevents immediate re-entry)
+                        if not hasattr(self, '_sold_today'):
+                            self._sold_today = set()
+                        self._sold_today.add(symbol)
+                        logger.info("Added {} to same-day cooldown blacklist after filled SELL.", symbol)
                 else:
                     logger.warning("⚠️ Trade status for {} is {} (not FILLED). Skipping local database & portfolio updates.", symbol, order.status.value)
-                    
-                    # Add to same-day cooldown blacklist
-                    if not hasattr(self, '_sold_today'):
-                        self._sold_today = set()
-                    self._sold_today.add(symbol)
-                    logger.info("Added {} to same-day cooldown blacklist.", symbol)
             else:
                 reject_reason = order.reason if hasattr(order, 'reason') else "unknown"
                 logger.warning("??Order REJECTED for {} {}: {}", action, symbol, reject_reason)

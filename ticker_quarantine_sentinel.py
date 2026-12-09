@@ -65,7 +65,13 @@ class TickerQuarantineSentinel:
 
         since_date = (date.today() - timedelta(days=self.cooldown_days)).strftime("%Y-%m-%d")
         
-        # 1. Sync from DB
+        # Prune stale SHADOW_* entries that previously poisoned live trading
+        for sym_k in list(self.registry.keys()):
+            rsn_u = str(self.registry[sym_k].get("reason", "")).upper()
+            if "SHADOW_" in rsn_u or "BROKER_LIQUIDATION_RECONCILED" in rsn_u:
+                del self.registry[sym_k]
+
+        # 1. Sync from live DB losses only (shadow paper experiments must NOT block real alpha)
         if os.path.exists(db_path):
             try:
                 conn = sqlite3.connect(db_path)
@@ -74,29 +80,17 @@ class TickerQuarantineSentinel:
                     SELECT symbol, pnl, pnl_pct, reason, created_at
                     FROM trades
                     WHERE side = 'SELL' AND pnl < 0 AND date(created_at) >= ?
+                      AND COALESCE(reason, '') NOT LIKE 'BROKER_LIQUIDATION_RECONCILED%'
+                      AND COALESCE(reason, '') NOT LIKE 'SHADOW_%'
                 """, (since_date,))
                 for row in cur.fetchall():
                     sym, pnl, pnl_pct, reason, created_at = row
-                    self.quarantine_symbol(sym, float(pnl_pct or 0.0), reason or "STOP_LOSS", created_at, save=False)
+                    # Ignore tiny <0.5% friction losses so minor slippage exits don't lock out leaders for 14 days
+                    if abs(float(pnl_pct or 0.0)) >= 0.005:
+                        self.quarantine_symbol(sym, float(pnl_pct or 0.0), reason or "STOP_LOSS", created_at, save=False)
                 conn.close()
             except Exception as e:
                 logger.debug("Quarantine DB sync error: {}", e)
-
-        # 2. Sync from Shadow State
-        shadow_path = os.path.join(base_dir, "shadow_state.json")
-        if not os.path.exists(shadow_path):
-            shadow_path = "/home/ubuntu/kis-auto-trading/shadow_state.json"
-        if os.path.exists(shadow_path):
-            try:
-                with open(shadow_path, 'r', encoding='utf-8') as f:
-                    s_data = json.load(f)
-                for t in s_data.get("closed_trades", []):
-                    if float(t.get("pnl", 0.0)) < 0:
-                        exit_t = t.get("exit_time", "")
-                        if exit_t and exit_t[:10] >= since_date:
-                            self.quarantine_symbol(t.get("symbol"), float(t.get("pnl_pct", 0.0)), t.get("reason", "SHADOW_LOSS"), exit_t, save=False)
-            except Exception as e:
-                logger.debug("Quarantine shadow sync error: {}", e)
 
         self._save_registry()
 
