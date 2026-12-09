@@ -313,8 +313,8 @@ class DynamicScreener:
         import sys
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
         try:
-            futures = {executor.submit(_safe_prelim_score, sym): sym for sym in candidates[:120]}
-            for future in concurrent.futures.as_completed(futures, timeout=40):
+            futures = {executor.submit(_safe_prelim_score, sym): sym for sym in candidates[:90]}
+            for future in concurrent.futures.as_completed(futures, timeout=60):
                 try:
                     result = future.result()
                     if result:
@@ -322,16 +322,16 @@ class DynamicScreener:
                 except Exception as e:
                     logger.debug("Preliminary scoring future failed: {}", e)
         except concurrent.futures.TimeoutError:
-            logger.warning("Preliminary screener scoring completed up to 40s limit")
+            logger.warning("Preliminary screener scoring completed up to 60s limit ({} scored)", len(preliminary_scored))
         finally:
             if sys.version_info >= (3, 9):
                 executor.shutdown(wait=False, cancel_futures=True)
             else:
                 executor.shutdown(wait=False)
 
-        # Sort by preliminary score and take the top 40 elite finalists for full 5-pillar scoring
+        # Sort by preliminary score and take the top 25 elite finalists for full 5-pillar scoring
         preliminary_scored.sort(key=lambda x: x.total_score, reverse=True)
-        top_candidates = [s.symbol for s in preliminary_scored[:40]]
+        top_candidates = [s.symbol for s in preliminary_scored[:25]]
         
         # Pass 2: Full event-driven scoring (Finnhub news, insider, earnings, 5-pillar deep metrics)
         scored = []
@@ -343,10 +343,10 @@ class DynamicScreener:
                 return None
 
         if top_candidates:
-            executor2 = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+            executor2 = concurrent.futures.ThreadPoolExecutor(max_workers=8)
             try:
                 futures2 = {executor2.submit(_safe_full_score, sym): sym for sym in top_candidates}
-                for future in concurrent.futures.as_completed(futures2, timeout=45):
+                for future in concurrent.futures.as_completed(futures2, timeout=65):
                     try:
                         result = future.result()
                         if result:
@@ -354,7 +354,7 @@ class DynamicScreener:
                     except Exception as e:
                         logger.debug("Full scoring future failed: {}", e)
             except concurrent.futures.TimeoutError:
-                logger.warning("Full screener scoring completed up to 45s limit")
+                logger.warning("Full screener scoring completed up to 65s limit ({} scored)", len(scored))
             finally:
                 if sys.version_info >= (3, 9):
                     executor2.shutdown(wait=False, cancel_futures=True)
@@ -1280,7 +1280,9 @@ class DynamicScreener:
             if symbol in self._ohlcv_cache:
                 hist = self._ohlcv_cache[symbol]
             else:
-                hist = kis_data.download(symbol, period="1y", progress=False)
+                hist = kis_data.download(symbol, period="6mo" if preliminary else "1y", progress=False)
+                if hist is not None and not hist.empty and len(hist) >= 20:
+                    self._ohlcv_cache[symbol] = hist
             
             if hist is None or hist.empty or len(hist) < 20:
                 return None

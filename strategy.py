@@ -890,8 +890,18 @@ class StrategyEngine:
             logger.debug("NR7 check skipped for {}: {}", symbol, _nr_err)
 
         # ── Setup A: 52주 고점 돌파 (Breakout) ─────────────────────────────
-        # 52주 신고가 3.5% 이내 + 상승추세(SMA20>SMA50) + 거래량/모멘텀 확인 = 최상위 추세 지속 스윙 신호
-        vol_ratio_today = float(df_daily['Volume'].iloc[-1]) / float(df_daily['Volume'].iloc[-21:-1].mean()) if len(df_daily) >= 21 and float(df_daily['Volume'].iloc[-21:-1].mean()) > 0 else 1.0
+        # Normalize partial cumulative intraday volume by US session elapsed fraction so morning breakouts aren't penalized as 0.1x RVOL
+        _session_pace_div = 1.0
+        try:
+            _now_et_vol = datetime.now(pytz.timezone('US/Eastern'))
+            if _now_et_vol.weekday() < 5 and time(9, 30) <= _now_et_vol.time() < time(16, 0):
+                _mins_open = ((_now_et_vol.hour - 9) * 60 + _now_et_vol.minute - 30)
+                _session_pace_div = max(0.15, min(1.0, (max(1, _mins_open) / 390.0) ** 0.85))
+        except Exception:
+            _session_pace_div = 1.0
+
+        _avg_vol_20d = float(df_daily['Volume'].iloc[-21:-1].mean()) if len(df_daily) >= 21 else 0.0
+        vol_ratio_today = ((float(df_daily['Volume'].iloc[-1]) / _session_pace_div) / _avg_vol_20d) if _avg_vol_20d > 0 else 1.0
         is_breakout = structural_uptrend and (pct_from_high >= -0.035) and (vol_ratio_today >= 1.15 or (indicators.rsi >= 55 and indicators.rsi <= 75))
 
         # ── Setup B: 20일선 눌림목 매수 (20MA Trend Pullback) ───────────────
@@ -1093,10 +1103,10 @@ class StrategyEngine:
                     _sr_rr = _dist_res / max(_dist_sup, 0.008)
 
                     # Block buying right underneath a major resistance ceiling without breakout volume
-                    _has_vol_breakout = (vol_ratio_today >= 1.35) or is_vcp_breakout or is_gap_and_hold
-                    if _nearest_res and 0.0 <= _dist_res <= 0.015 and not _has_vol_breakout and _sr_rr < 1.3:
+                    _has_vol_breakout = (vol_ratio_today >= 1.25) or is_vcp_breakout or is_gap_and_hold
+                    if _nearest_res and 0.0 <= _dist_res <= 0.015 and not _has_vol_breakout and _sr_rr < 1.1:
                         logger.info(
-                            "🚫 [RESISTANCE_CEILING_GUARD] {} rejected: ${:.2f} is {:.1%} below {} resistance ${:.2f} (R:R {:.2f}, RVOL {:.2f}x < 1.35x)",
+                            "🚫 [RESISTANCE_CEILING_GUARD] {} rejected: ${:.2f} is {:.1%} below {} resistance ${:.2f} (R:R {:.2f}, PaceRVOL {:.2f}x < 1.25x)",
                             symbol, current_price, _dist_res, _nearest_res.source, _nearest_res.price, _sr_rr, vol_ratio_today
                         )
                         return EntrySignal(
